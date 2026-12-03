@@ -72,11 +72,12 @@ pub const COMMANDS: &[&str] = &[
     "instance.members",
     "instance.members.verify",
     "instance.channel",
-    "instance.channel.info",
+    "instance.channel_info",
     "instance.message",
     "instance.relay.grant",
     "instance.relay.revoke",
     "instance.relay.list",
+    "instance.relay_auth",
     "signin.start",
     "signin.poll",
     "signin.status",
@@ -161,7 +162,7 @@ pub const READ_ONLY: &[&str] = &[
     "signin.status",
     "signin.list",
     "instance.members.verify",
-    "instance.channel.info",
+    "instance.channel_info",
     "instance.relay.list",
 ];
 
@@ -1587,7 +1588,7 @@ impl Ctx {
     /// good statement) and `instance.members.verify` (checks a statement
     /// offline).
     async fn instance(&self, op: &str) -> Result<Value, Error> {
-        if op == "channel.info" {
+        if op == "channel_info" {
             let client = crate::InstanceClient::new(
                 self.issuer()?,
                 self.opt("product").unwrap_or_default(),
@@ -1599,6 +1600,30 @@ impl Ctx {
                 Some(info) => json!({"available": true, "channel": info}),
                 None => json!({"available": false}),
             });
+        }
+        if op == "relay_auth" {
+            // The relay's own call: nothing to verify, so no keys.
+            let socket_id = self.req("socket_id")?;
+            let grants: Vec<String> = match self.input.get("grants") {
+                Some(Value::Array(a)) if !a.is_empty() => a
+                    .iter()
+                    .map(|g| g.as_str().map(str::to_string))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| bad_input("`grants` holds each grant body as a string."))?,
+                _ => {
+                    return Err(bad_input(
+                        "`grants` must be a non-empty array of grant bodies.",
+                    ));
+                }
+            };
+            let client = crate::InstanceClient::new(
+                self.issuer()?,
+                self.req("product")?,
+                Vec::new(),
+                self.transport.clone(),
+                self.device()?,
+            );
+            return client.relay_auth(&socket_id, &grants).await;
         }
         let product = self.req("product")?;
         let keys = self.keys()?;

@@ -519,6 +519,29 @@ impl InstanceClient {
         }
     }
 
+    /// `POST /v1/instance/relay-auth`, for a relay (this client's product
+    /// is the relay's): one socket joins the channels of every instance
+    /// whose grant it holds. `grants` are the bodies exactly as the
+    /// instances signed them, sent as `grants[0]`, `grants[1]`, and so on.
+    /// The answer is meros.co's, unchanged: `{"grants": [...]}`, one entry
+    /// per grant in order, `{grant_id, product, device_id, channel, auth}` or
+    /// `{grant_id?, error, error_description}`.
+    pub async fn relay_auth(
+        &self,
+        socket_id: &str,
+        grants: &[String],
+    ) -> Result<serde_json::Value, Error> {
+        let keys: Vec<String> = (0..grants.len()).map(|i| format!("grants[{i}]")).collect();
+        let mut fields = vec![("socket_id", socket_id)];
+        fields.extend(
+            keys.iter()
+                .map(String::as_str)
+                .zip(grants.iter().map(String::as_str)),
+        );
+        self.call(&self.endpoint("/v1/instance/relay-auth"), &fields)
+            .await
+    }
+
     /// Verifies a message from the channel (the `message` of its event
     /// data), however it arrived, and decodes the types this client knows.
     /// A statement it carries is verified as [`members`](Self::members)

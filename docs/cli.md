@@ -621,12 +621,33 @@ Every message is the signed `instance_message` envelope: the product key's
 signature, `typ`, `product`, and this instance's `device_id` are checked
 before anything is reported. Bad input exits 3 before anything runs.
 
-### `instance.channel.info`
+### `instance.channel_info`
 
-The issuer's `meros_instance_channel`: `{"available": true, "channel": {url,
-auth_endpoint, relay_auth_endpoint, relay_grant_revoke_endpoint,
-activity_timeout}}`, or `{"available": false}`. Needs only `issuer`.
-Read-only.
+The issuer's discovery entry `meros_instance_channel`: `{"available": true,
+"channel": {url, auth_endpoint, relay_auth_endpoint,
+relay_grant_revoke_endpoint, activity_timeout}}`, or `{"available": false}`
+while the issuer has no channel. Needs only `issuer`. Read-only.
+
+### `instance.relay_auth`
+
+For a relay: joins the channels of the instances whose grants it holds, for
+one socket of its own. Input: `product` (the relay's), `socket_id` (from its
+own socket's `pusher:connection_established`), `grants` (each grant body,
+exactly as the instance gave it). Sends `POST /v1/instance/relay-auth`,
+signed with this state directory's device key, the grants as `grants[0]`,
+`grants[1]`, and so on, and returns the issuer's answer unchanged:
+
+```json
+{"grants": [{"grant_id": "...", "product": "...", "device_id": "...",
+             "channel": "private-instance....", "auth": "key:hmac"},
+            {"grant_id": "...", "error": "grant_expired",
+             "error_description": "..."}]}
+```
+
+One entry per grant, in order. Call it again with every grant after each
+reconnect. Refusals of the whole call: exit 1 `not_a_relay` (403),
+`unknown_device`, `bad_signature`, `invalid_request` (no grants, or more
+than 200), `rate_limited`, `channel_unavailable`.
 
 ### `instance.message`
 

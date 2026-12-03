@@ -2162,7 +2162,7 @@ async fn the_instance_channel_streams_members_changes_and_relay_grants() {
         json!({"patch": {"devices": {&id: me["pubkey"]}, "team": "acct-team"}}),
     )
     .await;
-    let info = call("instance.channel.info", json!({})).await;
+    let info = call("instance.channel_info", json!({})).await;
     assert_eq!(info["available"], true);
     assert!(
         info["channel"]["url"]
@@ -2328,7 +2328,7 @@ async fn the_instance_channel_streams_members_changes_and_relay_grants() {
     assert_eq!(forged.output["error"]["code"], "verify_failed");
 
     call("fake.set", json!({"patch": {"channel": false}})).await;
-    let off = call("instance.channel.info", json!({})).await;
+    let off = call("instance.channel_info", json!({})).await;
     assert_eq!(off["available"], false);
 }
 
@@ -2393,4 +2393,92 @@ fn the_binary_streams_one_line_per_update() {
         (json!(true), json!("stopped"))
     );
     assert_eq!(child.wait().unwrap().code(), Some(exit::OK));
+}
+
+/// A relay's side: its own signed relay-auth, with an instance's grant
+/// passed through unchanged and the issuer's answer returned as it is.
+#[tokio::test]
+async fn a_relay_joins_an_instance_channel_with_its_grant() {
+    let env = Env::new();
+    let relay_dir = env.dir.path().join("relay");
+    let relay = json!({"state_dir": relay_dir.to_str().unwrap(), "product": "relay-product"});
+    let info = env.ok("instance.channel_info", relay.clone()).await;
+    assert!(
+        info["channel"]["relay_auth_endpoint"]
+            .as_str()
+            .unwrap()
+            .ends_with("/v1/instance/relay-auth")
+    );
+
+    // Both known to the issuer; the relay's product may relay.
+    let me = env.ok("device.identity", json!({})).await;
+    let them = env.ok("device.identity", relay.clone()).await;
+    {
+        let mut st = env.fake.state();
+        for d in [&me, &them] {
+            st.devices.insert(
+                d["device_id"].as_str().unwrap().into(),
+                d["pubkey"].as_str().unwrap().into(),
+            );
+        }
+        st.team = Some("acct-team".into());
+        st.relay_products.insert("relay-product".into());
+    }
+    let relay_id = them["device_id"].as_str().unwrap();
+    let g = env
+        .ok("instance.relay.grant", json!({"relay_device_id": relay_id}))
+        .await;
+    let other = env
+        .ok(
+            "instance.relay.grant",
+            json!({"relay_device_id": "someone-else"}),
+        )
+        .await;
+
+    let mut input = relay.clone();
+    input["socket_id"] = json!("123.456");
+    input["grants"] = json!([g["grant"], other["grant"]]);
+    let a = env.ok("instance.relay_auth", input).await;
+    let grants = a["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 2);
+    assert_eq!(grants[0]["grant_id"], g["grant_id"]);
+    assert_eq!(grants[0]["device_id"], me["device_id"]);
+    assert!(
+        grants[0]["channel"]
+            .as_str()
+            .unwrap()
+            .starts_with("private-instance.example-app.")
+    );
+    assert_eq!(grants[1]["error"], "wrong_relay");
+    // Sent as grants[0], grants[1], signed with the relay's key.
+    let sent = env
+        .fake
+        .requests_to("/v1/instance/relay-auth")
+        .pop()
+        .unwrap();
+    let fields: Vec<(String, String)> = sent.form_fields();
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| k == "grants[0]" && v == g["grant"].as_str().unwrap())
+    );
+    assert!(fields.iter().any(|(k, _)| k == "grants[1]"));
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| k == "device_id" && v == relay_id)
+    );
+
+    // Not a relay product: the issuer's refusal, unchanged.
+    let mut input = json!({"socket_id": "1.2", "grants": [g["grant"]]});
+    let o = env.run("instance.relay_auth", input.take()).await;
+    assert_eq!(o.exit, exit::REFUSED, "{}", o.output);
+    assert_eq!(o.output["error"]["code"], "not_a_relay");
+    let (code, err) = env
+        .refused(
+            "instance.relay_auth",
+            json!({"socket_id": "1.2", "grants": []}),
+        )
+        .await;
+    assert_eq!((code, err.as_str()), (exit::USAGE, "bad_input"));
 }
