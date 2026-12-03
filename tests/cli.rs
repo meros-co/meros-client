@@ -2126,3 +2126,271 @@ async fn instance_members_are_kept_and_verified_offline() {
     let (code, err) = env.refused("instance.members", json!({"keys": {}})).await;
     assert_eq!((code, err.as_str()), (exit::USAGE, "bad_input"));
 }
+
+/// The instance channel through the helper, in fake mode: the stream runs
+/// while other calls change the fake, as an app's separate calls would.
+#[tokio::test]
+async fn the_instance_channel_streams_members_changes_and_relay_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = json!({
+        "state_dir": dir.path().join("state").to_str().unwrap(),
+        "issuer": "fake:",
+        "product": "example-app",
+        "keys": {SERVER_KID: server_keys()[0].1},
+    });
+    let input = |extra: Value| {
+        let mut input = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        input
+    };
+    let call = |command: &str, extra: Value| {
+        let (command, input) = (command.to_string(), input(extra));
+        async move {
+            let o = cli::run(&command, input, FakeMeros::new()).await;
+            assert_eq!(o.exit, exit::OK, "{command}: {}", o.output);
+            o.output
+        }
+    };
+
+    // A known instance of a team.
+    let me = call("device.identity", json!({})).await;
+    let id = me["device_id"].as_str().unwrap().to_string();
+    call(
+        "fake.set",
+        json!({"patch": {"devices": {&id: me["pubkey"]}, "team": "acct-team"}}),
+    )
+    .await;
+    let info = call("instance.channel.info", json!({})).await;
+    assert_eq!(info["available"], true);
+    assert!(
+        info["channel"]["url"]
+            .as_str()
+            .unwrap()
+            .contains("protocol=7")
+    );
+
+    // Relay grants: made once, kept until due, renewed on request.
+    let g = call(
+        "instance.relay.grant",
+        json!({"relay_device_id": "relay-1"}),
+    )
+    .await;
+    assert_eq!(g["made"], true);
+    assert_eq!(
+        g["expires_at"].as_i64().unwrap() - g["issued_at"].as_i64().unwrap(),
+        30 * 86_400
+    );
+    assert!(
+        g["grant"]
+            .as_str()
+            .unwrap()
+            .contains("relay_device_id=relay-1")
+    );
+    let again = call(
+        "instance.relay.grant",
+        json!({"relay_device_id": "relay-1"}),
+    )
+    .await;
+    assert_eq!(
+        (again["made"].clone(), again["grant_id"].clone()),
+        (json!(false), g["grant_id"].clone())
+    );
+    let renewed = call(
+        "instance.relay.grant",
+        json!({"relay_device_id": "relay-1", "renew": true}),
+    )
+    .await;
+    assert_ne!(renewed["grant_id"], g["grant_id"]);
+    let list = call("instance.relay.list", json!({})).await;
+    assert_eq!(list["grants"].as_array().unwrap().len(), 1);
+
+    // The stream, with the changes made while it runs.
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = |event: &str, via: Option<&str>| {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l["event"] == event && via.is_none_or(|v| l["via"] == v))
+    };
+    let wait = |event: &'static str, via: Option<&'static str>| {
+        let seen = &seen;
+        async move {
+            for _ in 0..300 {
+                if seen(event, via) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("no {event} {via:?}");
+        }
+    };
+    let sink = lines.clone();
+    let mut push = move |v: Value| sink.lock().unwrap().push(v);
+    let stream = cli::run_stream(
+        "instance.channel",
+        input(json!({"duration": 4})),
+        FakeMeros::new(),
+        &mut push,
+    );
+    let drive = async {
+        wait("members", Some("catch_up")).await;
+        call(
+            "fake.set",
+            json!({"patch": {"instance_members": [
+                {"sub": "u1", "name": "Pat", "email": "pat@example.com", "team_role": "owner", "role": "admin"},
+                {"sub": "u2", "name": "Sam", "email": "sam@example.com", "team_role": "member", "role": "viewer"},
+            ]}}),
+        )
+        .await;
+        let sent = call("fake.members_updated", json!({"device_id": &id})).await;
+        assert_eq!(sent["sent"], true);
+        wait("members", Some("members.updated")).await;
+        call(
+            "fake.instance_message",
+            json!({"device_id": &id, "type": "alert", "body": {}}),
+        )
+        .await;
+        wait("ignored", None).await;
+        let r = call(
+            "instance.relay.revoke",
+            json!({"relay_device_id": "relay-1"}),
+        )
+        .await;
+        assert_eq!(r["grant_id"], renewed["grant_id"]);
+        wait("relay.revoked", None).await;
+        call("fake.channel_drop", json!({})).await;
+        wait("disconnected", None).await;
+    };
+    let (outcome, ()) = tokio::join!(stream, drive);
+    assert_eq!(outcome.exit, exit::OK, "{}", outcome.output);
+    assert_eq!(outcome.output["event"], "stopped");
+    let lines = lines.lock().unwrap().clone();
+    let catch_ups = lines
+        .iter()
+        .filter(|l| l["event"] == "members" && l["via"] == "catch_up")
+        .count();
+    assert_eq!(catch_ups, 2, "{lines:#?}");
+    let pushed = lines
+        .iter()
+        .find(|l| l["via"] == "members.updated")
+        .unwrap();
+    assert_eq!(pushed["members"][1]["sub"], "u2");
+    assert_eq!(pushed["kept"], true);
+    let revoked = lines
+        .iter()
+        .find(|l| l["event"] == "relay.revoked")
+        .unwrap();
+    // Never presented, so meros.co doesn't know its relay yet.
+    assert_eq!(revoked["grant_id"], renewed["grant_id"]);
+    assert_eq!(revoked["relay_device_id"], Value::Null);
+    let down = lines.iter().find(|l| l["event"] == "disconnected").unwrap();
+    assert!(down["retry_in"].as_f64().unwrap() <= 1.0);
+    assert!(down["error"]["code"].is_string());
+
+    // The newest statement is kept; the revoked grant is gone.
+    let kept = call("instance.members.verify", json!({})).await;
+    assert_eq!(kept["version"], pushed["version"]);
+    let list = call("instance.relay.list", json!({})).await;
+    assert!(list["grants"].as_array().unwrap().is_empty());
+
+    // A message passed on by other means (a relay) is verified the same.
+    let name = meros_client::fake::channel_name("example-app", &id);
+    call(
+        "fake.set",
+        json!({"patch": {"channel_subscribed": [name], "channel_outbox": []}}),
+    )
+    .await;
+    call(
+        "fake.members_updated",
+        json!({"device_id": &id, "type": "statement.renewed"}),
+    )
+    .await;
+    let state = call("fake.state", json!({})).await;
+    let data: Value =
+        serde_json::from_str(state["state"]["channel_outbox"][0][2].as_str().unwrap()).unwrap();
+    let token = data["message"].as_str().unwrap();
+    let m = call("instance.message", json!({"message": token})).await;
+    assert_eq!(
+        (m["event"].clone(), m["via"].clone()),
+        (json!("members"), json!("statement.renewed"))
+    );
+    let (p, _) = token.split_once('.').unwrap();
+    let forged = cli::run(
+        "instance.message",
+        input(json!({"message": format!("{p}.{}", "A".repeat(86))})),
+        FakeMeros::new(),
+    )
+    .await;
+    assert_eq!(forged.exit, exit::LOCAL);
+    assert_eq!(forged.output["error"]["code"], "verify_failed");
+
+    call("fake.set", json!({"patch": {"channel": false}})).await;
+    let off = call("instance.channel.info", json!({})).await;
+    assert_eq!(off["available"], false);
+}
+
+/// The binary prints a stream's lines as they come, then its outcome.
+#[test]
+fn the_binary_streams_one_line_per_update() {
+    use std::io::{BufRead, Write};
+    let bin = env!("CARGO_BIN_EXE_meros-client");
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let run = |command: &str, input: Value| -> Value {
+        let mut child = std::process::Command::new(bin)
+            .arg(command)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let base =
+        json!({"state_dir": state.to_str().unwrap(), "issuer": "fake:", "product": "example-app"});
+    let me = run("device.identity", base.clone());
+    let id = me["device_id"].as_str().unwrap().to_string();
+    let mut set = base.clone();
+    set["patch"] = json!({"devices": {&id: me["pubkey"]}, "team": "acct-team"});
+    assert_eq!(run("fake.set", set)["ok"], true);
+
+    let mut input = base.clone();
+    input["keys"] = json!({SERVER_KID: server_keys()[0].1});
+    input["duration"] = json!(3);
+    let mut child = std::process::Command::new(bin)
+        .arg("instance.channel")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    assert_eq!(next()["event"], "connected");
+    assert_eq!(next()["via"], "catch_up");
+    // Another process changes the members.
+    let mut push = base.clone();
+    push["device_id"] = json!(id);
+    assert_eq!(run("fake.members_updated", push)["sent"], true);
+    assert_eq!(next()["via"], "members.updated");
+    let last = next();
+    assert_eq!(
+        (last["ok"].clone(), last["event"].clone()),
+        (json!(true), json!("stopped"))
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(exit::OK));
+}

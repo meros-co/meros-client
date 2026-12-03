@@ -576,6 +576,7 @@ Input: `product`, `keys` (the product's statement keys). Returns:
 - The kept version is sent each time: when nothing changed, the answer is
   the same list with `unchanged: true` and a fresh statement.
 - Call it at each sign-in and after reconnecting, never on a timer.
+  `instance.channel` makes the call after each reconnect itself.
 - Offline, the kept statement is reported with `cached: true`; with none
   kept, the call exits 2. Run sessions on it only while `expired` is false.
 - Refusals: exit 1 `unknown_device` (403: not activated or registered),
@@ -590,6 +591,81 @@ and this instance: a statement issued to another instance doesn't verify.
 Returns the same view (without `unchanged` and `cached`). Exit 4
 `not_cached` with nothing kept, `verify_failed` for a statement that doesn't
 verify. Read-only.
+
+### `instance.channel`
+
+Keeps the instance on its channel, so a role change reaches it at once
+instead of at the next sign-in. It runs until the process ends, or for
+`duration` seconds when given, and prints one JSON object per line as things
+happen, then `{"ok": true, "event": "stopped"}`. Input: `product`, `keys`,
+`duration?`.
+
+It finds the socket in the issuer's discovery (`meros_instance_channel`),
+connects (Pusher protocol 7), joins the instance's private channel with a
+signed `channel-auth` call, and after every connect asks
+`POST /v1/instance/members` with the kept version, since messages sent while
+it was away aren't replayed. It reconnects on its own, backing off up to a
+minute. The state directory is locked only while something is written, so
+other calls run meanwhile.
+
+| `event` | Fields | Means |
+|---|---|---|
+| `connected` | `socket_id`, `channel` | Joined the channel |
+| `members` | The `instance.members` view, `via`, `unchanged`, `kept` | A verified statement: `via` is `catch_up`, `members.updated` (the members or roles changed) or `statement.renewed` (the same list, good for seven more days). It's kept in `members.json` unless a newer one is (`kept`) |
+| `relay.revoked` | `grant_id`, `relay_device_id` | A relay grant was revoked; it's dropped from the kept grants. `relay_device_id` is null when the relay never used the grant |
+| `ignored` | `type` | A verified message of a type this helper doesn't know |
+| `refused` | `reason` | A message that didn't verify (signature, type, product or instance), dropped |
+| `disconnected` | `error`, `retry_in` (seconds) | The connection ended or couldn't be made. `error.code` `not_configured` means the issuer has no channel yet; it tries again every five minutes |
+
+Every message is the signed `instance_message` envelope: the product key's
+signature, `typ`, `product`, and this instance's `device_id` are checked
+before anything is reported. Bad input exits 3 before anything runs.
+
+### `instance.channel.info`
+
+The issuer's `meros_instance_channel`: `{"available": true, "channel": {url,
+auth_endpoint, relay_auth_endpoint, relay_grant_revoke_endpoint,
+activity_timeout}}`, or `{"available": false}`. Needs only `issuer`.
+Read-only.
+
+### `instance.message`
+
+Verifies one channel message (`message`, the token from an event's `data`)
+and acts on it as `instance.channel` would, for a message that arrived some
+other way, such as through a relay. Returns the same line `instance.channel`
+would print. Exit 4 `verify_failed` for a message that doesn't verify.
+
+### Relay grants
+
+An instance can let its venue's relay join its channel for it.
+The grant is the instance's own signed form body, naming the relay by its
+device id and lasting up to 30 days; it's handed to the relay unchanged, and
+never sent to Meros by the instance.
+
+- `instance.relay.grant`: input `relay_device_id`, `renew?`, `lifetime?`
+  (seconds, at most 30 days). Returns the grant kept for that relay, or
+  makes one when there is none, it's within seven days of expiring, or
+  `renew` is true (do that at once when the relay reports `grant_expired` or
+  `grant_revoked`):
+
+  ```json
+  {"grant_id": "...", "relay_device_id": "...", "issued_at": 1796300000,
+   "expires_at": 1798892000, "renew_at": 1798287200, "due": false,
+   "expired": false, "grant": "product=...&sig=...", "made": true}
+  ```
+
+  Give the relay `grant`, exactly as it is. Grants are kept in
+  `relay-grants.json`, one per relay.
+- `instance.relay.revoke`: input `grant_id`, or `relay_device_id` for the
+  kept one. Meros refuses the grant from then on and tells the channel
+  `relay.revoked`, so the relay leaves. Returns `{"revoked": true,
+  grant_id}`. Exit 1 `invalid_request` (403) for another instance's grant.
+- `instance.relay.list`: the kept grants, as above, under `grants`.
+  Read-only.
+
+Receiving messages through the relay isn't built yet: the relay's side of
+the LAN is still being defined. `instance.message` already verifies a
+message however it arrived.
 
 ## Device licenses
 
@@ -816,6 +892,9 @@ real binary without writing its own fake.
 | `fake.publish_pack` | `product`, `pack`, `payload`, `entitled?` | Publishes the next version of a pack |
 | `fake.support_reply` | `ticket_id`, `message` | Support answers a ticket |
 | `fake.advance` | `seconds` | Moves the clock, e.g. past a device code's expiry |
+| `fake.members_updated` | `product`, `device_id`, `type?` | Sends the instance its current statement as `members.updated` (or `statement.renewed`) on its channel. Returns `{sent}`: false when no `instance.channel` is connected, and then the message is lost, as on Meros |
+| `fake.instance_message` | `product`, `device_id`, `type`, `body?` | Sends any message type, signed, to the instance's channel. Returns `{sent}` |
+| `fake.channel_drop` | | Closes every channel connection, as a dropped network does |
 
 Useful knobs for `fake.set`:
 
@@ -834,7 +913,9 @@ Useful knobs for `fake.set`:
   - `id_token_overrides` (claims laid over every id_token);
 - cloud-managed users: `members_enabled` (with `team` set: a personal
   instance gets none), `member_roles`, `instance_members` (the version
-  follows their content);
+  follows their content), `devices` (id → pubkey: the instance must be
+  known), `channel` (false: no channel in discovery), `revoked_grants`,
+  `relay_products` (the products allowed to call `relay-auth`);
   - `sso_audiences`, `sso_sub`;
 - device registration: `registered_devices` (id → `[pubkey, account]`),
   `devices_scope` (false refuses with `insufficient_scope`);

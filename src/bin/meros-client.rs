@@ -1,13 +1,14 @@
 //! `meros-client <command>`: reads the command's JSON input from stdin (or
 //! `--input <file>`), prints one JSON object on stdout and exits with a code
-//! from `meros_client::cli::exit`. `meros-client commands` lists the
+//! from `meros_client::cli::exit`. A streaming command (`instance.channel`)
+//! prints one JSON object per line as things happen, then its outcome. `meros-client commands` lists the
 //! commands; `docs/cli.md` documents them.
 
 use std::io::Read;
 use std::sync::Arc;
 
 use meros_client::ReqwestTransport;
-use meros_client::cli::{self, COMMANDS, exit};
+use meros_client::cli::{self, COMMANDS, STREAMING, exit};
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage: meros-client <command> [--input <file>]
@@ -39,8 +40,17 @@ fn main() {
                     .enable_all()
                     .build()
                     .expect("a Tokio runtime");
-                let outcome =
-                    runtime.block_on(cli::run(command, input, Arc::new(ReqwestTransport::new())));
+                let transport = Arc::new(ReqwestTransport::new());
+                let outcome = if STREAMING.contains(&command) {
+                    runtime.block_on(cli::run_stream(command, input, transport, &mut |line| {
+                        use std::io::Write;
+                        let mut out = std::io::stdout().lock();
+                        let _ = writeln!(out, "{line}");
+                        let _ = out.flush();
+                    }))
+                } else {
+                    runtime.block_on(cli::run(command, input, transport))
+                };
                 (outcome.exit, outcome.output)
             }
             Err(message) => (

@@ -71,6 +71,12 @@ pub const COMMANDS: &[&str] = &[
     "device.unregister",
     "instance.members",
     "instance.members.verify",
+    "instance.channel",
+    "instance.channel.info",
+    "instance.message",
+    "instance.relay.grant",
+    "instance.relay.revoke",
+    "instance.relay.list",
     "signin.start",
     "signin.poll",
     "signin.status",
@@ -138,7 +144,14 @@ pub const COMMANDS: &[&str] = &[
     "fake.publish_pack",
     "fake.support_reply",
     "fake.advance",
+    "fake.instance_message",
+    "fake.members_updated",
+    "fake.channel_drop",
 ];
+
+/// Commands that run until stopped and report as they go: one JSON object
+/// per line (see [`run_stream`]).
+pub const STREAMING: &[&str] = &["instance.channel"];
 
 /// Commands that only read the state directory.
 pub const READ_ONLY: &[&str] = &[
@@ -148,6 +161,8 @@ pub const READ_ONLY: &[&str] = &[
     "signin.status",
     "signin.list",
     "instance.members.verify",
+    "instance.channel.info",
+    "instance.relay.list",
 ];
 
 const LOCAL_CODES: &[&str] = &[
@@ -162,8 +177,17 @@ const LOCAL_CODES: &[&str] = &[
     "signed_out",
 ];
 
-/// Runs one command against `transport`.
+/// Runs one command against `transport`. A [`STREAMING`] command's lines
+/// come back together in `events`.
 pub async fn run(command: &str, input: Value, transport: Arc<dyn Transport>) -> Outcome {
+    if STREAMING.contains(&command) {
+        let mut events = Vec::new();
+        let mut outcome = run_stream(command, input, transport, &mut |v| events.push(v)).await;
+        if outcome.exit == exit::OK {
+            outcome.output["events"] = Value::Array(events);
+        }
+        return outcome;
+    }
     let Value::Object(input) = input else {
         return failure(bad_input("The input must be a JSON object."));
     };
@@ -373,6 +397,29 @@ fn fake_command(
         }
         "fake.support_reply" => {
             fake.support_replies(&text("ticket_id")?, &text("message")?);
+            Ok(json!({}))
+        }
+        "fake.instance_message" => {
+            let body = input.get("body").cloned().unwrap_or(json!({}));
+            let sent = fake.push_instance_message(
+                &text("product")?,
+                &text("device_id")?,
+                &text("type")?,
+                body,
+            );
+            Ok(json!({"sent": sent}))
+        }
+        "fake.members_updated" => {
+            let kind = input
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("members.updated")
+                .to_string();
+            let sent = fake.push_members(&text("product")?, &text("device_id")?, &kind);
+            Ok(json!({"sent": sent}))
+        }
+        "fake.channel_drop" => {
+            fake.drop_channel_sockets();
             Ok(json!({}))
         }
         "fake.advance" => {
@@ -1540,6 +1587,19 @@ impl Ctx {
     /// good statement) and `instance.members.verify` (checks a statement
     /// offline).
     async fn instance(&self, op: &str) -> Result<Value, Error> {
+        if op == "channel.info" {
+            let client = crate::InstanceClient::new(
+                self.issuer()?,
+                self.opt("product").unwrap_or_default(),
+                Vec::new(),
+                self.transport.clone(),
+                Arc::new(MemSigner::none()),
+            );
+            return Ok(match client.discover_channel().await? {
+                Some(info) => json!({"available": true, "channel": info}),
+                None => json!({"available": false}),
+            });
+        }
         let product = self.req("product")?;
         let keys = self.keys()?;
         if keys.is_empty() {
@@ -1599,6 +1659,16 @@ impl Ctx {
                     Err(e) => Err(e),
                 }
             }
+            "message" | "relay.grant" | "relay.revoke" | "relay.list" => {
+                let client = crate::InstanceClient::new(
+                    self.issuer().unwrap_or_default(),
+                    product.clone(),
+                    keys.clone(),
+                    self.transport.clone(),
+                    device.clone(),
+                );
+                self.relay_and_message(op, &client, &state).await
+            }
             "members.verify" => {
                 let statement = match self.opt("statement") {
                     Some(s) => s,
@@ -1612,6 +1682,83 @@ impl Ctx {
                 };
                 Ok(members_view(&verify(&statement)?))
             }
+            _ => unreachable!(),
+        }
+    }
+
+    /// `instance.message` (a message from the channel, however it arrived:
+    /// verified, and acted on), and the relay grants: `instance.relay.grant`
+    /// (the grant for a relay, made or renewed when due), `.revoke` and
+    /// `.list`.
+    async fn relay_and_message(
+        &self,
+        op: &str,
+        client: &crate::InstanceClient,
+        state: &State,
+    ) -> Result<Value, Error> {
+        let mut grants = state
+            .read_json(RELAY_GRANTS)
+            .and_then(|v| {
+                serde_json::from_value::<Vec<crate::RelayGrant>>(v["grants"].clone()).ok()
+            })
+            .unwrap_or_default();
+        let save = |grants: &Vec<crate::RelayGrant>| {
+            state.write_json(RELAY_GRANTS, &json!({"grants": grants}))
+        };
+        let now = unix_now();
+        match op {
+            "message" => {
+                let out = message_line(client.accept_message(&self.req("message")?)?, state)?;
+                if out["event"] == "relay.revoked" {
+                    let before = grants.len();
+                    grants.retain(|g| out["grant_id"].as_str() != Some(g.grant_id.as_str()));
+                    if grants.len() != before {
+                        save(&grants)?;
+                    }
+                }
+                Ok(out)
+            }
+            "relay.grant" => {
+                let relay = self.req("relay_device_id")?;
+                let renew = self.input.get("renew").and_then(|v| v.as_bool()) == Some(true);
+                let lifetime = self
+                    .opt_i64("lifetime")?
+                    .unwrap_or(crate::instance::RELAY_GRANT_MAX_LIFETIME);
+                let held = grants.iter().position(|g| g.relay_device_id == relay);
+                let (grant, made) = match held {
+                    Some(i) if !renew && !grants[i].due(now) => (grants[i].clone(), false),
+                    _ => {
+                        let g = client.relay_grant(&relay, lifetime)?;
+                        grants.retain(|x| x.relay_device_id != relay);
+                        grants.push(g.clone());
+                        save(&grants)?;
+                        (g, true)
+                    }
+                };
+                Ok(grant_view(&grant, now, Some(made)))
+            }
+            "relay.revoke" => {
+                let grant_id = match (self.opt("grant_id"), self.opt("relay_device_id")) {
+                    (Some(id), _) => id,
+                    (None, Some(relay)) => grants
+                        .iter()
+                        .find(|g| g.relay_device_id == relay)
+                        .map(|g| g.grant_id.clone())
+                        .ok_or_else(|| {
+                            Error::new(None, "not_cached", format!("No grant is held for {relay}."))
+                        })?,
+                    (None, None) => {
+                        return Err(bad_input("Give `grant_id` or `relay_device_id`."));
+                    }
+                };
+                client.revoke_relay_grant(&grant_id).await?;
+                grants.retain(|g| g.grant_id != grant_id);
+                save(&grants)?;
+                Ok(json!({"revoked": true, "grant_id": grant_id}))
+            }
+            "relay.list" => Ok(json!({
+                "grants": grants.iter().map(|g| grant_view(g, now, None)).collect::<Vec<_>>(),
+            })),
             _ => unreachable!(),
         }
     }
@@ -2773,6 +2920,304 @@ fn parse_rfc3339(t: &str) -> Option<i64> {
 /// becomes `_`.
 /// Where `instance.members` keeps the last good members statement.
 const MEMBERS: &str = "members.json";
+
+/// Where `instance.relay.grant` keeps the grants it made.
+const RELAY_GRANTS: &str = "relay-grants.json";
+
+/// A relay grant as the helper reports it; `made` says whether this call
+/// made it.
+fn grant_view(g: &crate::RelayGrant, now: i64, made: Option<bool>) -> Value {
+    let mut v = json!({
+        "grant_id": g.grant_id,
+        "relay_device_id": g.relay_device_id,
+        "issued_at": g.issued_at,
+        "expires_at": g.expires_at,
+        "renew_at": g.renew_at(),
+        "due": g.due(now),
+        "expired": now >= g.expires_at,
+        "grant": g.body,
+    });
+    if let Some(m) = made {
+        v["made"] = json!(m);
+    }
+    v
+}
+
+/// Keeps a statement unless a newer one is held; whether it was kept.
+fn keep_members(state: &State, a: &crate::MembersAnswer) -> Result<bool, Error> {
+    let held = state
+        .read_json(MEMBERS)
+        .and_then(|c| payload_of(c["statement"].as_str()?))
+        .and_then(|p| p["iat"].as_i64());
+    if held.is_some_and(|iat| iat > a.members.iat) {
+        return Ok(false);
+    }
+    state.write_json(
+        MEMBERS,
+        &json!({"statement": a.statement, "version": a.members.version}),
+    )?;
+    Ok(true)
+}
+
+/// A members statement as a channel line.
+fn members_line(a: &crate::MembersAnswer, via: &str, kept: bool) -> Value {
+    let mut out = members_view(&a.members);
+    out["event"] = json!("members");
+    out["via"] = json!(via);
+    out["unchanged"] = json!(a.unchanged);
+    out["kept"] = json!(kept);
+    out
+}
+
+/// A verified channel message as a line, its statement kept.
+fn message_line(m: crate::ChannelMessage, state: &State) -> Result<Value, Error> {
+    use crate::ChannelMessage as M;
+    Ok(match m {
+        M::MembersUpdated(a) => members_line(&a, "members.updated", keep_members(state, &a)?),
+        M::StatementRenewed(a) => members_line(&a, "statement.renewed", keep_members(state, &a)?),
+        M::RelayRevoked {
+            grant_id,
+            relay_device_id,
+        } => {
+            json!({"event": "relay.revoked", "grant_id": grant_id, "relay_device_id": relay_device_id})
+        }
+        M::Other(m) => json!({"event": "ignored", "type": m.kind, "id": m.id}),
+    })
+}
+
+// ───────────────────────────── The instance channel ─────────────────────────────
+
+/// A device key held in memory, so a long-running command doesn't hold the
+/// state directory's lock.
+struct MemSigner {
+    id: String,
+    key: Option<SigningKey>,
+}
+
+impl MemSigner {
+    /// No key: for calls that sign nothing.
+    fn none() -> MemSigner {
+        MemSigner {
+            id: String::new(),
+            key: None,
+        }
+    }
+}
+
+impl DeviceSigner for MemSigner {
+    fn identity(&self) -> Option<DeviceIdentity> {
+        Some(DeviceIdentity {
+            id: self.id.clone(),
+            pubkey: URL_SAFE_NO_PAD.encode(self.key.as_ref()?.verifying_key().to_bytes()),
+        })
+    }
+
+    fn sign(&self, method: &str, path: &str, ts: i64) -> Option<String> {
+        let input = format!("{method}|{path}|{}|{ts}", self.id);
+        Some(URL_SAFE_NO_PAD.encode(self.key.as_ref()?.sign(input.as_bytes()).to_bytes()))
+    }
+
+    fn sign_message(&self, message: &str) -> Option<String> {
+        Some(URL_SAFE_NO_PAD.encode(self.key.as_ref()?.sign(message.as_bytes()).to_bytes()))
+    }
+}
+
+/// Runs `f` on the fake kept in `dir`, under its lock, and saves it.
+fn with_fake_file<R>(
+    dir: &Path,
+    f: impl FnOnce(&mut crate::fake::FakeState) -> R,
+) -> Result<R, Error> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("fake.lock"))
+        .map_err(state_error)?;
+    lock.lock().map_err(state_error)?;
+    let path = dir.join("fake.json");
+    let mut state: crate::fake::FakeState = match fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| state_error(format!("fake.json: {e}")))?
+        }
+        Err(_) => {
+            let mut s = crate::fake::FakeState::default();
+            s.signed_tokens = true;
+            s
+        }
+    };
+    let r = f(&mut state);
+    let bytes = serde_json::to_vec_pretty(&state).map_err(state_error)?;
+    write_private(&path, &bytes).map_err(state_error)?;
+    Ok(r)
+}
+
+/// The fake kept in a state directory, loaded and saved for each request,
+/// so other calls can change it while a stream runs.
+struct FileFake {
+    dir: PathBuf,
+}
+
+impl Transport for FileFake {
+    fn send(
+        &self,
+        request: crate::HttpRequest,
+    ) -> BoxFuture<'_, Result<crate::HttpResponse, Error>> {
+        let r = with_fake_file(&self.dir, |st| {
+            let fake = crate::fake::FakeMeros::with_state(std::mem::take(st));
+            let response = fake.handle(request);
+            *st = std::mem::take(&mut *fake.state());
+            response
+        });
+        Box::pin(async move { r })
+    }
+}
+
+/// Runs a [`STREAMING`] command, handing each line to `line` as it comes,
+/// and returns the final outcome: for `instance.channel`, `{"event":
+/// "stopped"}` after `duration` seconds (when given; otherwise it runs until
+/// the process ends).
+///
+/// `instance.channel` keeps the instance on its channel: lines are
+/// `connected`, `members` (with `via`: `catch_up`, `members.updated` or
+/// `statement.renewed`; the statement is kept as `instance.members` keeps
+/// it), `relay.revoked`, `ignored` (a type this helper doesn't know),
+/// `refused` (a message that didn't verify) and `disconnected` (with the
+/// error and `retry_in` seconds). The state directory is locked only while
+/// something is written to it.
+pub async fn run_stream(
+    command: &str,
+    input: Value,
+    transport: Arc<dyn Transport>,
+    line: &mut dyn FnMut(Value),
+) -> Outcome {
+    if !STREAMING.contains(&command) {
+        return failure(bad_input(format!("{command} doesn't stream.")));
+    }
+    let Value::Object(mut input) = input else {
+        return failure(bad_input("The input must be a JSON object."));
+    };
+    match channel_stream(&mut input, transport, line).await {
+        Ok(v) => success(v),
+        Err(e) => failure(e),
+    }
+}
+
+async fn channel_stream(
+    input: &mut Map<String, Value>,
+    transport: Arc<dyn Transport>,
+    line: &mut dyn FnMut(Value),
+) -> Result<Value, Error> {
+    use crate::channel::{ChannelUpdate, InstanceChannel, WsConnector};
+    let dir = input
+        .get("state_dir")
+        .and_then(|v| v.as_str())
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| bad_input("Missing input field `state_dir`."))?;
+    let duration = match input.get("duration") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|d| *d > 0.0)
+                .map(std::time::Duration::from_secs_f64)
+                .ok_or_else(|| bad_input("`duration` is a number of seconds."))?,
+        ),
+    };
+    let fake = input.get("issuer").and_then(|v| v.as_str()) == Some(FAKE_ISSUER);
+    let (transport, connector): (Arc<dyn Transport>, Arc<dyn crate::channel::Connector>) = if fake {
+        create_private_dir(Path::new(&dir)).map_err(state_error)?;
+        input.insert("issuer".into(), json!(FAKE_ORIGIN));
+        let at = PathBuf::from(&dir);
+        let access: crate::fake::FakeStateAccess =
+            Arc::new(move |f: &mut dyn FnMut(&mut crate::fake::FakeState)| {
+                let _ = with_fake_file(&at, |st| f(st));
+            });
+        (
+            Arc::new(FileFake {
+                dir: PathBuf::from(&dir),
+            }),
+            crate::fake::fake_connector(access),
+        )
+    } else {
+        (transport, Arc::new(WsConnector::new()))
+    };
+    let source = KeySource::from_input(input, &dir)?;
+
+    // What the run needs from the state directory, then let it go.
+    let (client, version) = {
+        let ctx = Ctx::open(input.clone(), transport.clone(), None, false)?;
+        let product = ctx.req("product")?;
+        let keys = ctx.keys()?;
+        if keys.is_empty() {
+            return Err(bad_input(
+                "Members statements are verified against `keys`; give the product's keys.",
+            ));
+        }
+        let device = ctx.device()?;
+        let signer = MemSigner {
+            id: device.id.clone(),
+            key: Some(device.key.clone()),
+        };
+        let version = ctx
+            .state()?
+            .read_json(MEMBERS)
+            .and_then(|c| c["version"].as_str().map(str::to_string));
+        let client =
+            crate::InstanceClient::new(ctx.issuer()?, product, keys, transport, Arc::new(signer));
+        (Arc::new(client), version)
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let channel = InstanceChannel::new(client, connector);
+    let task = tokio::spawn(async move { channel.run(version, tx).await });
+    let deadline = duration.map(|d| tokio::time::Instant::now() + d);
+    loop {
+        let update = match deadline {
+            Some(at) => match tokio::time::timeout_at(at, rx.recv()).await {
+                Ok(u) => u,
+                Err(_) => break,
+            },
+            None => rx.recv().await,
+        };
+        let Some(update) = update else { break };
+        let out = match update {
+            ChannelUpdate::Connected { socket_id, channel } => {
+                json!({"event": "connected", "socket_id": socket_id, "channel": channel})
+            }
+            ChannelUpdate::Members { answer, via } => {
+                let state = State::open(&dir, &source)?;
+                members_line(&answer, via.as_str(), keep_members(&state, &answer)?)
+            }
+            ChannelUpdate::RelayRevoked {
+                grant_id,
+                relay_device_id,
+            } => {
+                let state = State::open(&dir, &source)?;
+                if let Some(v) = state.read_json(RELAY_GRANTS) {
+                    let mut grants: Vec<crate::RelayGrant> =
+                        serde_json::from_value(v["grants"].clone()).unwrap_or_default();
+                    let before = grants.len();
+                    grants.retain(|g| g.grant_id != grant_id);
+                    if grants.len() != before {
+                        state.write_json(RELAY_GRANTS, &json!({"grants": grants}))?;
+                    }
+                }
+                json!({"event": "relay.revoked", "grant_id": grant_id, "relay_device_id": relay_device_id})
+            }
+            ChannelUpdate::Ignored { kind } => json!({"event": "ignored", "type": kind}),
+            ChannelUpdate::Refused { reason } => json!({"event": "refused", "reason": reason}),
+            ChannelUpdate::Disconnected { error, retry_in } => json!({
+                "event": "disconnected",
+                "error": failure(error).output["error"].clone(),
+                "retry_in": retry_in.as_secs_f64(),
+            }),
+        };
+        line(out);
+    }
+    drop(rx);
+    let _ = task.await;
+    Ok(json!({"event": "stopped"}))
+}
 
 /// A verified members statement as the helper reports it.
 fn members_view(s: &crate::MembersStatement) -> Value {
