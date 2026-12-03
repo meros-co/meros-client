@@ -248,6 +248,9 @@ async fn a_device_license_activates_renews_works_offline_and_releases() {
         st.signed_tokens = true;
         st.license_keys.insert("KEY-1".into());
         st.features.insert("example-app.pro".into());
+        // Tokens last 30 days from the fake's clock, and `license.status`
+        // judges them by this machine's: keep the two together.
+        st.clock = meros_client::http::unix_now();
     }
     assert_eq!(env.ok("license.status", json!({})).await["active"], false);
     let a = env
