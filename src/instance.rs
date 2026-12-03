@@ -186,18 +186,36 @@ impl InstanceClient {
     /// `invalid_request` (also an unknown product), `rate_limited`, and
     /// `not_configured` (503: the product has no signing key there yet).
     pub async fn members(&self, version: Option<&str>) -> Result<MembersAnswer, Error> {
-        let nonce = crate::device::nonce();
-        let mut fields = vec![("product", self.product.as_str()), ("nonce", &nonce)];
+        self.members_on(None, version).await
+    }
+
+    /// [`members`](Self::members) through a relay (`POST {relay}/members`):
+    /// the same call, signed for meros.co, which the relay passes on
+    /// unchanged and whose answer it returns unchanged. For the catch-up
+    /// when the instance is on the relay's socket, or has no way to meros.co
+    /// of its own. The relay refuses with `no_grant` (403) when it holds no
+    /// grant from this instance, and `relay_unavailable` (503) while it
+    /// isn't connected to meros.co.
+    pub async fn members_through(
+        &self,
+        relay: &RelayLink,
+        version: Option<&str>,
+    ) -> Result<MembersAnswer, Error> {
+        self.members_on(Some((relay, "/members")), version).await
+    }
+
+    async fn members_on(
+        &self,
+        relay: Option<(&RelayLink, &str)>,
+        version: Option<&str>,
+    ) -> Result<MembersAnswer, Error> {
+        let mut fields = Vec::new();
         if let Some(v) = version.filter(|v| !v.is_empty()) {
             fields.push(("version", v));
         }
-        let url = format!(
-            "{}/v1/instance/members",
-            self.base_url.trim_end_matches('/')
-        );
-        let request = crate::device::signed_form(self.device.as_ref(), &url, &fields, unix_now())?
-            .header("Accept", "application/json");
-        let r = self.transport.send(request).await?;
+        let r = self
+            .send_signed("/v1/instance/members", &fields, relay)
+            .await?;
         if !r.ok() {
             return Err(Error::from_response(&r));
         }
@@ -304,6 +322,41 @@ impl RelayGrant {
     }
 }
 
+/// A relay's calls: the base of its LAN API (`https://{host}:{port}{path}`,
+/// `path` from its DNS-SD record, usually `/relay/v1`) and the transport to
+/// reach it. A relay may use a self-signed certificate: what it passes on
+/// is trusted only because it is signed, so its transport needn't check the
+/// certificate.
+#[derive(Clone)]
+pub struct RelayLink {
+    pub base_url: String,
+    pub transport: Arc<dyn crate::Transport>,
+}
+
+impl RelayLink {
+    pub fn url(&self, call: &str) -> String {
+        format!("{}{call}", self.base_url.trim_end_matches('/'))
+    }
+}
+
+impl std::fmt::Debug for RelayLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayLink")
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// A relay's answer to a grant it accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantAccepted {
+    pub grant_id: String,
+    pub product: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub expires_at: i64,
+}
+
 /// A verified `instance_message` envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstanceMessage {
@@ -404,19 +457,48 @@ impl InstanceClient {
     /// A signed instance call: `product`, a nonce and `fields`, refusals as
     /// errors.
     async fn call(&self, url: &str, fields: &[(&str, &str)]) -> Result<serde_json::Value, Error> {
+        let r = self.send_to(url, fields, None).await?;
+        if !r.ok() {
+            return Err(Error::from_response(&r));
+        }
+        Ok(r.value())
+    }
+
+    /// A call signed for `url` (`product`, a nonce, `fields`), sent there,
+    /// or to `send_to` through another transport with the body unchanged.
+    async fn send_to(
+        &self,
+        url: &str,
+        fields: &[(&str, &str)],
+        send_to: Option<(&dyn crate::Transport, String)>,
+    ) -> Result<crate::HttpResponse, Error> {
         let nonce = crate::device::nonce();
         let mut all = vec![
             ("product", self.product.as_str()),
             ("nonce", nonce.as_str()),
         ];
         all.extend_from_slice(fields);
-        let request = crate::device::signed_form(self.device.as_ref(), url, &all, unix_now())?
+        let mut request = crate::device::signed_form(self.device.as_ref(), url, &all, unix_now())?
             .header("Accept", "application/json");
-        let r = self.transport.send(request).await?;
-        if !r.ok() {
-            return Err(Error::from_response(&r));
+        match send_to {
+            None => self.transport.send(request).await,
+            Some((transport, to)) => {
+                request.url = to;
+                transport.send(request).await
+            }
         }
-        Ok(r.value())
+    }
+
+    /// A meros.co instance call at `path`, sent to meros.co, or through
+    /// `relay` to its `{base}{relay_path}` with the body unchanged.
+    async fn send_signed(
+        &self,
+        path: &str,
+        fields: &[(&str, &str)],
+        relay: Option<(&RelayLink, &str)>,
+    ) -> Result<crate::HttpResponse, Error> {
+        let via = relay.map(|(r, p)| (r.transport.as_ref() as &dyn crate::Transport, r.url(p)));
+        self.send_to(&self.endpoint(path), fields, via).await
     }
 
     /// The channel's discovery entry, or None while meros.co has no channel.
@@ -502,13 +584,37 @@ impl InstanceClient {
     /// from then on and tells the channel `relay.revoked`, so the relay
     /// leaves. `invalid_request` (403) when the grant is another instance's.
     pub async fn revoke_relay_grant(&self, grant_id: &str) -> Result<(), Error> {
-        let v = self
-            .call(
-                &self.endpoint("/v1/instance/relay-grant/revoke"),
+        self.revoke_on(None, grant_id).await
+    }
+
+    /// [`revoke_relay_grant`](Self::revoke_relay_grant) through the relay
+    /// holding the grant (`POST {relay}/revoke`), for an instance with no
+    /// way to meros.co of its own: the relay passes the signed call on
+    /// unchanged and returns meros.co's answer.
+    pub async fn revoke_relay_grant_through(
+        &self,
+        relay: &RelayLink,
+        grant_id: &str,
+    ) -> Result<(), Error> {
+        self.revoke_on(Some((relay, "/revoke")), grant_id).await
+    }
+
+    async fn revoke_on(
+        &self,
+        relay: Option<(&RelayLink, &str)>,
+        grant_id: &str,
+    ) -> Result<(), Error> {
+        let r = self
+            .send_signed(
+                "/v1/instance/relay-grant/revoke",
                 &[("grant_id", grant_id)],
+                relay,
             )
             .await?;
-        if v["revoked"].as_bool() == Some(true) {
+        if !r.ok() {
+            return Err(Error::from_response(&r));
+        }
+        if r.value()["revoked"].as_bool() == Some(true) {
             Ok(())
         } else {
             Err(Error::new(
@@ -540,6 +646,51 @@ impl InstanceClient {
         );
         self.call(&self.endpoint("/v1/instance/relay-auth"), &fields)
             .await
+    }
+
+    /// Hands a relay this instance's grant (`POST {relay}/grant`, the body
+    /// exactly as signed for meros.co). The relay presents it to meros.co
+    /// at once and answers with meros.co's result: accepted, the relay has
+    /// joined the instance's channel; otherwise meros.co's error for the
+    /// grant (`grant_expired`, `grant_revoked`, `wrong_relay`,
+    /// `different_account`, ...), or `relay_unavailable` (503).
+    pub async fn present_grant(
+        &self,
+        relay: &RelayLink,
+        grant: &RelayGrant,
+    ) -> Result<GrantAccepted, Error> {
+        let mut request = crate::HttpRequest::new("POST", relay.url("/grant"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json");
+        request.body = grant.body.clone().into_bytes();
+        let r = relay.transport.send(request).await?;
+        if !r.ok() {
+            return Err(Error::from_response(&r));
+        }
+        r.parse()
+    }
+
+    /// The relay's own authorization for its socket
+    /// (`POST {relay}/channel-auth`, signed over the relay's path):
+    /// `private-relay.{product}.{device_id}`, the channel the relay delivers
+    /// this instance's messages on. Use the name exactly as returned.
+    pub async fn relay_channel_auth(
+        &self,
+        relay: &RelayLink,
+        socket_id: &str,
+    ) -> Result<ChannelAuth, Error> {
+        let url = relay.url("/channel-auth");
+        let r = self
+            .send_to(
+                &url,
+                &[("socket_id", socket_id)],
+                Some((relay.transport.as_ref(), url.clone())),
+            )
+            .await?;
+        if !r.ok() {
+            return Err(Error::from_response(&r));
+        }
+        r.parse()
     }
 
     /// Verifies a message from the channel (the `message` of its event

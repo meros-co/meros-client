@@ -31,7 +31,10 @@ channel = ["tokio/rt", "tokio/time", "tokio/net", "tokio/macros", "dep:tokio-tun
 # The sealing key in the OS keychain (Windows Credential Manager, the macOS
 # Keychain, the Secret Service on Linux) for the helper's `key_source`.
 keychain = ["dep:keyring"]
-cli = ["reqwest", "tokio/rt", "tokio/time", "dep:chacha20poly1305", "fake", "loopback", "keychain", "channel"]
+# Finding a relay on the LAN by DNS-SD (`_meros-relay._tcp`), for the
+# instance channel's path through it.
+mdns = ["channel", "dep:mdns-sd"]
+cli = ["reqwest", "tokio/rt", "tokio/time", "dep:chacha20poly1305", "fake", "loopback", "keychain", "channel", "mdns"]
 
 [dependencies]
 base64 = "0.22"
@@ -51,11 +54,15 @@ futures-util = { version = "0.3", optional = true, default-features = false, fea
 # the musl and Windows ARM builds.
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = { version = "1", optional = true }
+mdns-sd = { version = "0.22", optional = true }
 meros-entitlement = { git = "https://github.com/meros-co/entitlements.git", branch = "main", optional = true }
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ed25519-dalek = "2"
 keyring = "4"
 tempfile = "3"

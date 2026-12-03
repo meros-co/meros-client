@@ -2482,3 +2482,118 @@ async fn a_relay_joins_an_instance_channel_with_its_grant() {
         .await;
     assert_eq!((code, err.as_str()), (exit::USAGE, "bad_input"));
 }
+
+/// The helper's stream through the venue's relay, in fake mode, and back to
+/// direct when the relay is turned off; revoking through the relay when
+/// meros.co can't be reached.
+#[tokio::test]
+async fn the_instance_channel_goes_through_the_relay_when_one_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = json!({
+        "state_dir": dir.path().join("state").to_str().unwrap(),
+        "issuer": "fake:",
+        "product": "example-app",
+        "keys": {SERVER_KID: server_keys()[0].1},
+    });
+    let input = |extra: Value| {
+        let mut input = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        input
+    };
+    let call = |command: &str, extra: Value| {
+        let (command, input) = (command.to_string(), input(extra));
+        async move {
+            let o = cli::run(&command, input, FakeMeros::new()).await;
+            assert_eq!(o.exit, exit::OK, "{command}: {}", o.output);
+            o.output
+        }
+    };
+    let me = call("device.identity", json!({})).await;
+    let id = me["device_id"].as_str().unwrap().to_string();
+    call(
+        "fake.set",
+        json!({"patch": {"devices": {&id: me["pubkey"]}, "team": "acct-team", "relay_advertised": "relay-1"}}),
+    )
+    .await;
+
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let sink = lines.clone();
+    let mut push = move |v: Value| sink.lock().unwrap().push(v);
+    let stream = cli::run_stream(
+        "instance.channel",
+        input(json!({"duration": 3})),
+        FakeMeros::new(),
+        &mut push,
+    );
+    let drive = async {
+        for _ in 0..300 {
+            if lines.lock().unwrap().iter().any(|l| l["via"] == "catch_up") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let sent = call("fake.members_updated", json!({"device_id": &id})).await;
+        assert_eq!(sent["sent"], true);
+        let s = call(
+            "fake.relay_status",
+            json!({"device_id": &id, "status": "disconnected"}),
+        )
+        .await;
+        assert_eq!(s["sent"], true);
+    };
+    let (outcome, ()) = tokio::join!(stream, drive);
+    assert_eq!(outcome.exit, exit::OK, "{}", outcome.output);
+    let lines = lines.lock().unwrap().clone();
+    let events: Vec<&str> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        &events[..3],
+        ["grant.made", "connected", "members"],
+        "{lines:#?}"
+    );
+    assert_eq!(lines[0]["relay_device_id"], "relay-1");
+    assert_eq!(lines[1]["relay"], "relay-1");
+    assert!(
+        lines[1]["channel"]
+            .as_str()
+            .unwrap()
+            .starts_with("private-relay.example-app.")
+    );
+    assert!(lines.iter().any(|l| l["via"] == "members.updated"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["event"] == "relay.status" && l["status"] == "disconnected")
+    );
+    // The grant the stream made is kept like any other.
+    let list = call("instance.relay.list", json!({})).await;
+    assert_eq!(list["grants"][0]["grant_id"], lines[0]["grant_id"]);
+
+    // No way to meros.co: revoked through the relay.
+    call("fake.set", json!({"patch": {"meros_unreachable": true}})).await;
+    let r = call(
+        "instance.relay.revoke",
+        json!({"relay_device_id": "relay-1"}),
+    )
+    .await;
+    assert_eq!(
+        (r["via"].clone(), r["grant_id"].clone()),
+        (json!("relay"), lines[0]["grant_id"].clone())
+    );
+    call("fake.set", json!({"patch": {"meros_unreachable": false}})).await;
+
+    // `relay: "off"`: direct, the relay still advertised.
+    let o = cli::run(
+        "instance.channel",
+        input(json!({"duration": 1, "relay": "off"})),
+        FakeMeros::new(),
+    )
+    .await;
+    assert_eq!(o.exit, exit::OK, "{}", o.output);
+    let first = &o.output["events"][0];
+    assert_eq!(
+        (first["event"].clone(), first["relay"].clone()),
+        (json!("connected"), Value::Null)
+    );
+}

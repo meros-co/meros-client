@@ -10,7 +10,10 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
-use meros_client::channel::{ChannelOptions, ChannelUpdate, InstanceChannel, Via, WsConnector};
+use meros_client::channel::{
+    ChannelOptions, ChannelPath, ChannelUpdate, InstanceChannel, MemoryGrants, RelayOptions, Via,
+    WsConnector,
+};
 use meros_client::fake::{FakeMeros, channel_name, server_keys};
 use meros_client::testing::TestDevice;
 use meros_client::{ChannelMessage, DeviceSigner, InstanceClient, verify_message};
@@ -105,7 +108,12 @@ async fn the_channel_catches_up_then_delivers_verified_messages() {
     let task = tokio::spawn(async move { channel.run(None, tx).await });
 
     match next(&mut rx).await {
-        ChannelUpdate::Connected { channel, socket_id } => {
+        ChannelUpdate::Connected {
+            channel,
+            socket_id,
+            relay,
+        } => {
+            assert_eq!(relay, None);
             assert_eq!(channel, channel_name(PRODUCT, "rack-1"));
             assert!(socket_id.contains('.'));
         }
@@ -521,4 +529,271 @@ async fn the_channel_works_over_a_real_websocket() {
         }
         u => panic!("{u:?}"),
     }
+}
+
+// ───────────────────────────── Through the relay ─────────────────────────────
+
+/// The relay's options against the fake: found while the fake advertises it.
+fn through_relay(fake: &Arc<FakeMeros>, grants: Arc<MemoryGrants>) -> ChannelPath {
+    ChannelPath::Relay(Arc::new(RelayOptions {
+        finder: fake.relay_finder(),
+        transport: fake.clone(),
+        connector: fake.connector(),
+        grants,
+        retry_after: Duration::from_secs(60),
+    }))
+}
+
+/// A fake with the instance known and a relay on the LAN.
+fn with_relay() -> (Arc<FakeMeros>, Arc<TestDevice>) {
+    let fake = FakeMeros::new();
+    let device = known(&fake, "rack-1");
+    let relay = TestDevice::new("relay-1");
+    let mut st = fake.state();
+    st.devices
+        .insert("relay-1".into(), relay.identity().unwrap().pubkey);
+    st.relay_advertised = Some("relay-1".into());
+    drop(st);
+    (fake, device)
+}
+
+#[tokio::test]
+async fn through_the_relay_the_instance_needs_no_way_to_meros_of_its_own() {
+    let (fake, device) = with_relay();
+    // Only the relay reaches meros.co.
+    fake.state().meros_unreachable = true;
+    let grants = Arc::new(MemoryGrants::default());
+    let (tx, mut rx) = unbounded_channel();
+    let channel = InstanceChannel::new(client(&fake, &device), fake.connector())
+        .with_options(quick())
+        .with_path(through_relay(&fake, grants.clone()));
+    tokio::spawn(async move { channel.run(None, tx).await });
+
+    // A grant is made for the relay found, handed over, and kept.
+    let grant = match next(&mut rx).await {
+        ChannelUpdate::GrantMade { grant } => *grant,
+        u => panic!("{u:?}"),
+    };
+    assert_eq!(grant.relay_device_id, "relay-1");
+    assert_eq!(
+        meros_client::channel::GrantStore::get(&*grants, "relay-1"),
+        Some(grant.clone())
+    );
+    let handed = fake.requests_to("/relay/v1/grant").pop().unwrap();
+    assert_eq!(
+        String::from_utf8(handed.body).unwrap(),
+        grant.body,
+        "unchanged"
+    );
+    match next(&mut rx).await {
+        ChannelUpdate::Connected { channel, relay, .. } => {
+            assert_eq!(channel, format!("private-relay.{PRODUCT}.rack-1"));
+            assert_eq!(relay.as_deref(), Some("relay-1"));
+        }
+        u => panic!("{u:?}"),
+    }
+    // The catch-up goes through the relay, signed for meros.co.
+    assert!(matches!(
+        next(&mut rx).await,
+        ChannelUpdate::Members {
+            via: Via::CatchUp,
+            ..
+        }
+    ));
+    let asked = fake.requests_to("/relay/v1/members").pop().unwrap();
+    assert!(asked.url.starts_with("https://relay.fake.test:8443/"));
+
+    // meros.co's messages, forwarded, verified as direct ones.
+    fake.state()
+        .instance_members
+        .push(member("u7", Some("viewer")));
+    assert!(fake.push_members(PRODUCT, "rack-1", "members.updated"));
+    match next(&mut rx).await {
+        ChannelUpdate::Members { answer, via } => {
+            assert_eq!(via, Via::MembersUpdated);
+            assert!(answer.members.member("u7").is_some());
+        }
+        u => panic!("{u:?}"),
+    }
+
+    // The relay's own word: lost meros.co for a while, then rejoined.
+    assert!(
+        fake.state()
+            .send_relay_status(PRODUCT, "rack-1", "disconnected")
+    );
+    assert!(
+        matches!(next(&mut rx).await, ChannelUpdate::RelayStatus { status, .. } if status == "disconnected")
+    );
+    assert!(fake.state().send_relay_status(PRODUCT, "rack-1", "joined"));
+    assert!(
+        matches!(next(&mut rx).await, ChannelUpdate::RelayStatus { status, .. } if status == "joined")
+    );
+    // After joined, a catch-up; the same version answers unchanged, with a
+    // statement no older than the last.
+    match next(&mut rx).await {
+        ChannelUpdate::Members { answer, via } => assert!(via == Via::CatchUp && answer.unchanged),
+        u => panic!("{u:?}"),
+    }
+
+    // The grant expired at meros.co: a new one, handed over at once.
+    assert!(
+        fake.state()
+            .send_relay_status(PRODUCT, "rack-1", "grant_expired")
+    );
+    assert!(
+        matches!(next(&mut rx).await, ChannelUpdate::RelayStatus { status, .. } if status == "grant_expired")
+    );
+    let renewed = match next(&mut rx).await {
+        ChannelUpdate::GrantMade { grant } => *grant,
+        u => panic!("{u:?}"),
+    };
+    assert_ne!(renewed.grant_id, grant.grant_id);
+    assert!(
+        matches!(next(&mut rx).await, ChannelUpdate::RelayStatus { status, .. } if status == "joined")
+    );
+}
+
+#[tokio::test]
+async fn a_relay_that_refuses_or_is_missing_leaves_the_instance_direct() {
+    let (fake, device) = with_relay();
+    // The relay can't reach meros.co: it refuses the grant.
+    fake.state().relay_up = false;
+    let (tx, mut rx) = unbounded_channel();
+    let channel = InstanceChannel::new(client(&fake, &device), fake.connector())
+        .with_options(quick())
+        .with_path(through_relay(&fake, Arc::new(MemoryGrants::default())));
+    tokio::spawn(async move { channel.run(None, tx).await });
+    assert!(matches!(
+        next(&mut rx).await,
+        ChannelUpdate::GrantMade { .. }
+    ));
+    match next(&mut rx).await {
+        ChannelUpdate::Disconnected { error, retry_in } => {
+            assert_eq!(error.code, "relay_unavailable");
+            assert_eq!(retry_in, Duration::ZERO);
+        }
+        u => panic!("{u:?}"),
+    }
+    match next(&mut rx).await {
+        ChannelUpdate::Connected { relay, channel, .. } => {
+            assert_eq!(relay, None);
+            assert_eq!(channel, channel_name(PRODUCT, "rack-1"));
+        }
+        u => panic!("{u:?}"),
+    }
+
+    // No relay on the LAN at all: direct from the start.
+    let fake = FakeMeros::new();
+    let device = known(&fake, "rack-1");
+    let (tx, mut rx) = unbounded_channel();
+    let channel = InstanceChannel::new(client(&fake, &device), fake.connector())
+        .with_options(quick())
+        .with_path(through_relay(&fake, Arc::new(MemoryGrants::default())));
+    tokio::spawn(async move { channel.run(None, tx).await });
+    assert!(matches!(
+        next(&mut rx).await,
+        ChannelUpdate::Connected { relay: None, .. }
+    ));
+}
+
+#[tokio::test]
+async fn revoking_through_the_relay_sends_the_instance_direct() {
+    let (fake, device) = with_relay();
+    let grants = Arc::new(MemoryGrants::default());
+    let c = client(&fake, &device);
+    let (tx, mut rx) = unbounded_channel();
+    let channel = InstanceChannel::new(c.clone(), fake.connector())
+        .with_options(quick())
+        .with_path(through_relay(&fake, grants.clone()));
+    tokio::spawn(async move { channel.run(None, tx).await });
+    let grant = match next(&mut rx).await {
+        ChannelUpdate::GrantMade { grant } => *grant,
+        u => panic!("{u:?}"),
+    };
+    assert!(matches!(
+        next(&mut rx).await,
+        ChannelUpdate::Connected { relay: Some(_), .. }
+    ));
+    assert!(matches!(next(&mut rx).await, ChannelUpdate::Members { .. }));
+
+    // No way to meros.co: revoked through the relay, which passes it on.
+    fake.state().meros_unreachable = true;
+    let ep = meros_client::channel::RelayFinder::find(&*fake.relay_finder())
+        .await
+        .unwrap();
+    c.revoke_relay_grant_through(&ep.link(fake.clone()), &grant.grant_id)
+        .await
+        .unwrap();
+    assert!(fake.state().revoked_grants.contains(&grant.grant_id));
+    match next(&mut rx).await {
+        ChannelUpdate::RelayRevoked {
+            grant_id,
+            relay_device_id,
+        } => {
+            assert_eq!(grant_id, grant.grant_id);
+            assert_eq!(relay_device_id.as_deref(), Some("relay-1"));
+        }
+        u => panic!("{u:?}"),
+    }
+    assert!(meros_client::channel::GrantStore::get(&*grants, "relay-1").is_none());
+    // The relay has left: at once direct, connected once meros.co is back.
+    assert!(
+        matches!(next(&mut rx).await, ChannelUpdate::Disconnected { retry_in, .. } if retry_in == Duration::ZERO)
+    );
+    fake.state().meros_unreachable = false;
+    loop {
+        match next(&mut rx).await {
+            ChannelUpdate::Disconnected { error, .. } => assert_eq!(error.code, "network"),
+            u => {
+                assert!(
+                    matches!(u, ChannelUpdate::Connected { relay: None, .. }),
+                    "{u:?}"
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// The relay's socket over TLS with a self-signed certificate: taken by the
+/// LAN connector, refused by the ordinary one.
+#[tokio::test]
+async fn the_lan_connector_takes_a_self_signed_relay() {
+    use futures_util::SinkExt;
+    let cert = rcgen::generate_simple_self_signed(vec!["relay.local".into()]).unwrap();
+    let der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![der], key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
+                    return;
+                };
+                let _ = ws
+                    .send(tokio_tungstenite::tungstenite::Message::text("hello"))
+                    .await;
+            });
+        }
+    });
+    let url = format!("wss://127.0.0.1:{port}/app/k?protocol=7");
+    use meros_client::channel::Connector;
+    let mut socket = WsConnector::lan().connect(&url).await.unwrap();
+    assert_eq!(socket.recv().await.unwrap().as_deref(), Some("hello"));
+    assert!(WsConnector::new().connect(&url).await.is_err());
 }

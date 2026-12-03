@@ -259,6 +259,23 @@ pub struct FakeState {
     /// The products that may relay instance channels
     /// (`/v1/instance/relay-auth`); their own channels can't be relayed.
     pub relay_products: BTreeSet<String>,
+    /// A relay on the LAN ([`RELAY_HOST`]), by its device id: found by
+    /// [`FakeMeros::relay_finder`] and answering its LAN calls and socket.
+    /// None: no relay.
+    pub relay_advertised: Option<String>,
+    /// Whether the relay is connected to meros.co; false answers
+    /// `relay_unavailable` (503).
+    pub relay_up: bool,
+    /// Instances the relay has joined for: device id to grant id.
+    pub relay_joined: BTreeMap<String, String>,
+    /// Relay channels a relay socket is subscribed to.
+    pub relay_subscribed: BTreeSet<String>,
+    /// The relay's own `relay.grant` events not yet read: `(relay channel,
+    /// data)`.
+    pub relay_events: Vec<(String, String)>,
+    /// meros.co can't be reached: every request but the relay's answers
+    /// with a network error (the relay still reaches it).
+    pub meros_unreachable: bool,
     /// Claims laid over every id_token, to test a client's checks (a
     /// foreign `aud`, a wrong `nonce`, an old `exp`).
     pub id_token_overrides: Map<String, Value>,
@@ -357,6 +374,12 @@ impl Default for FakeState {
             relay_grants: BTreeMap::new(),
             revoked_grants: BTreeSet::new(),
             relay_products: BTreeSet::new(),
+            relay_advertised: None,
+            relay_up: true,
+            relay_joined: BTreeMap::new(),
+            relay_subscribed: BTreeSet::new(),
+            relay_events: Vec::new(),
+            meros_unreachable: false,
             codes: HashMap::new(),
             request_product: "example-app".into(),
             refresh: HashSet::new(),
@@ -709,6 +732,9 @@ impl FakeMeros {
         if u.host_str() == Some(BUCKET_HOST) {
             return bucket(&mut st, &r, &u);
         }
+        if u.host_str() == Some(RELAY_HOST) {
+            return relay_lan(&mut st, &r, u.path());
+        }
         let segs: Vec<String> = u
             .path_segments()
             .map(|s| {
@@ -860,8 +886,22 @@ impl FakeMeros {
 
 impl Transport for FakeMeros {
     fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, Error>> {
-        let response = self.handle(request);
-        Box::pin(async move { Ok(response) })
+        let response = self.answer(request);
+        Box::pin(async move { response })
+    }
+}
+
+impl FakeMeros {
+    /// The answer, or a network error for meros.co while
+    /// [`FakeState::meros_unreachable`] is set.
+    pub(crate) fn answer(&self, r: HttpRequest) -> Result<HttpResponse, Error> {
+        let to_relay = url::Url::parse(&r.url)
+            .ok()
+            .is_some_and(|u| u.host_str() == Some(RELAY_HOST));
+        if !to_relay && self.state().meros_unreachable {
+            return Err(Error::network("The fake meros.co can't be reached"));
+        }
+        Ok(self.handle(r))
     }
 }
 
@@ -2887,6 +2927,11 @@ struct FakeConnector {
 #[cfg(feature = "channel")]
 struct FakeSocket {
     access: FakeStateAccess,
+    /// The relay's socket rather than meros.co's.
+    relay: bool,
+    /// On the relay's socket: the instance's meros.co channel it forwards,
+    /// and the relay channel it forwards to.
+    forward: Option<(String, String)>,
     socket_id: String,
     epoch: u64,
     subscribed: Option<String>,
@@ -2900,16 +2945,20 @@ impl crate::channel::Connector for FakeConnector {
         url: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn crate::channel::Socket>, Error>> {
         Box::pin(async move {
-            if url::Url::parse(url)
+            let host = url::Url::parse(url)
                 .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                != Some(CHANNEL_HOST.to_string())
-            {
+                .and_then(|u| u.host_str().map(str::to_string));
+            let relay = host.as_deref() == Some(RELAY_HOST);
+            if host.as_deref() != Some(CHANNEL_HOST) && !relay {
                 return Err(Error::network(format!("The fake has no socket at {url}")));
             }
             let (mut up, mut n, mut epoch) = (true, 0, 0);
             (self.access)(&mut |st| {
-                up = st.channel;
+                up = if relay {
+                    st.relay_advertised.is_some()
+                } else {
+                    st.channel && !st.meros_unreachable
+                };
                 n = st.next();
                 epoch = st.channel_epoch;
             });
@@ -2925,6 +2974,8 @@ impl crate::channel::Connector for FakeConnector {
             );
             Ok(Box::new(FakeSocket {
                 access: self.access.clone(),
+                relay,
+                forward: None,
                 socket_id,
                 epoch,
                 subscribed: None,
@@ -2948,18 +2999,44 @@ impl crate::channel::Socket for FakeSocket {
                         .as_str()
                         .unwrap_or_default()
                         .to_string();
-                    let ok = v["data"]["auth"].as_str()
+                    let mut ok = v["data"]["auth"].as_str()
                         == Some(channel_signature(&self.socket_id, &channel).as_str());
+                    // The relay's socket carries only relay channels, for
+                    // instances it has joined.
+                    let forward = if self.relay {
+                        let parts: Vec<&str> = channel.splitn(3, '.').collect();
+                        match parts.as_slice() {
+                            ["private-relay", product, device] => {
+                                Some((channel_name(product, device), device.to_string()))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    ok &= self.relay == forward.is_some();
+                    let mut live = true;
                     if ok {
-                        let mut live = true;
                         (self.access)(&mut |st| {
                             live = st.channel_epoch == self.epoch;
-                            if live {
-                                st.channel_subscribed.insert(channel.clone());
+                            match &forward {
+                                Some((_, device)) => {
+                                    ok = st.relay_joined.contains_key(device);
+                                    if live && ok {
+                                        st.relay_subscribed.insert(channel.clone());
+                                    }
+                                }
+                                None if live => {
+                                    st.channel_subscribed.insert(channel.clone());
+                                }
+                                None => {}
                             }
                         });
+                    }
+                    if ok {
                         if live {
                             self.subscribed = Some(channel.clone());
+                            self.forward = forward.map(|(instance, _)| (instance, channel.clone()));
                         }
                         self.queue.push_back(
                             json!({"event": "pusher_internal:subscription_succeeded",
@@ -2989,14 +3066,40 @@ impl crate::channel::Socket for FakeSocket {
                         closed = true;
                         return;
                     }
-                    if let Some(ch) = &self.subscribed {
-                        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut st.channel_outbox)
+                    let Some(ch) = &self.subscribed else { return };
+                    // What this socket delivers: its own channel, or on the
+                    // relay, the instance's meros.co channel under the relay
+                    // channel's name.
+                    let (source, shown) = match &self.forward {
+                        Some((instance, relay)) => (instance.clone(), relay.clone()),
+                        None => (ch.clone(), ch.clone()),
+                    };
+                    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut st.channel_outbox)
+                        .into_iter()
+                        .partition(|(c, _, _)| *c == source);
+                    st.channel_outbox = rest;
+                    for (_, event, data) in mine {
+                        // The relay leaves an instance's channel when its
+                        // grant is revoked.
+                        if self.forward.is_some() && event == "relay.revoked" {
+                            st.channel_subscribed.remove(&source);
+                            let device =
+                                shown.splitn(3, '.').nth(2).unwrap_or_default().to_string();
+                            st.relay_joined.remove(&device);
+                        }
+                        self.queue.push_back(
+                            json!({"event": event, "channel": shown, "data": data}).to_string(),
+                        );
+                    }
+                    if self.forward.is_some() {
+                        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut st.relay_events)
                             .into_iter()
-                            .partition(|(c, _, _)| c == ch);
-                        st.channel_outbox = rest;
-                        for (c, event, data) in mine {
+                            .partition(|(c, _)| *c == shown);
+                        st.relay_events = rest;
+                        for (_, data) in mine {
                             self.queue.push_back(
-                                json!({"event": event, "channel": c, "data": data}).to_string(),
+                                json!({"event": "relay.grant", "channel": shown, "data": data})
+                                    .to_string(),
                             );
                         }
                     }
@@ -3009,6 +3112,162 @@ impl crate::channel::Socket for FakeSocket {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
+        })
+    }
+}
+
+// ───────────────────────────── The relay on the LAN ─────────────────────────────
+
+/// The fake relay's host, port and socket key.
+pub const RELAY_HOST: &str = "relay.fake.test";
+pub const RELAY_PORT: u16 = 8443;
+pub const RELAY_KEY: &str = "relay-key";
+
+/// The relay channel an instance's messages come on through the relay.
+pub fn relay_channel(product: &str, device_id: &str) -> String {
+    format!("private-relay.{product}.{device_id}")
+}
+
+fn relay_err(status: u16, grant_id: Option<&str>, code: &str) -> HttpResponse {
+    let mut v = json!({"error": code, "error_description": format!("Refused: {code}.")});
+    if let Some(id) = grant_id {
+        v["grant_id"] = json!(id);
+    }
+    reply(status, v)
+}
+
+/// The relay's LAN calls, as the relay contract has them: `grant`
+/// (presented to meros.co at once), `channel-auth` for its own socket, and
+/// `members` and `revoke` passed to meros.co unchanged.
+fn relay_lan(st: &mut FakeState, r: &HttpRequest, path: &str) -> HttpResponse {
+    let Some(relay) = st.relay_advertised.clone() else {
+        return HttpResponse::new(404, Vec::new());
+    };
+    let call = path.strip_prefix("/relay/v1/").unwrap_or_default();
+    let f: HashMap<String, String> = r.form_fields().into_iter().collect();
+    let device = f.get("device_id").cloned().unwrap_or_default();
+    let joined = st.relay_joined.contains_key(&device);
+    if call != "grant" && call != "channel-auth" && !st.relay_up {
+        return relay_err(503, None, "relay_unavailable");
+    }
+    match call {
+        "grant" => {
+            let body = String::from_utf8_lossy(&r.body).to_string();
+            if !st.relay_up {
+                return relay_err(
+                    503,
+                    f.get("grant_id").map(String::as_str),
+                    "relay_unavailable",
+                );
+            }
+            match check_grant(st, &body, &relay) {
+                Ok((grant_id, product, device_id)) => {
+                    st.relay_grants.insert(
+                        grant_id.clone(),
+                        (product.clone(), device_id.clone(), relay.clone()),
+                    );
+                    st.relay_joined.insert(device_id.clone(), grant_id.clone());
+                    st.channel_subscribed
+                        .insert(channel_name(&product, &device_id));
+                    st.send_relay_status(&product, &device_id, "joined");
+                    reply(
+                        200,
+                        json!({"grant_id": grant_id, "product": product, "device_id": device_id,
+                               "expires_at": f.get("expires_at").and_then(|e| e.parse::<i64>().ok())}),
+                    )
+                }
+                Err((grant_id, code)) => relay_err(
+                    if code == "invalid_grant" { 400 } else { 403 },
+                    grant_id.as_deref(),
+                    code,
+                ),
+            }
+        }
+        "channel-auth" => {
+            if let Err(e) = signed_body(st, r, "/relay/v1/channel-auth") {
+                return e;
+            }
+            if !joined {
+                return relay_err(403, None, "no_grant");
+            }
+            let socket_id = f.get("socket_id").cloned().unwrap_or_default();
+            if !socket_id_ok(&socket_id) {
+                return relay_err(400, None, "invalid_request");
+            }
+            let channel = relay_channel(
+                f.get("product").map(String::as_str).unwrap_or_default(),
+                &device,
+            );
+            let auth = channel_signature(&socket_id, &channel);
+            reply(200, json!({"channel": channel, "auth": auth}))
+        }
+        "members" if joined => instance_members(st, r),
+        "revoke" if joined => revoke_relay_grant(st, r),
+        "members" | "revoke" => relay_err(403, None, "no_grant"),
+        _ => HttpResponse::new(404, Vec::new()),
+    }
+}
+
+impl FakeState {
+    /// The relay's own `relay.grant` event for an instance it has joined
+    /// (`joined`, `grant_expired`, `grant_revoked`, `disconnected`), sent if
+    /// a relay socket is on its relay channel. For `grant_expired` and
+    /// `grant_revoked`, the relay drops the grant and leaves the instance's
+    /// channel, as the relay does when meros.co refuses it.
+    pub fn send_relay_status(&mut self, product: &str, device_id: &str, status: &str) -> bool {
+        let Some(grant_id) = self.relay_joined.get(device_id).cloned() else {
+            return false;
+        };
+        if matches!(status, "grant_expired" | "grant_revoked") {
+            self.relay_joined.remove(device_id);
+            self.channel_subscribed
+                .remove(&channel_name(product, device_id));
+        }
+        let channel = relay_channel(product, device_id);
+        if !self.relay_subscribed.contains(&channel) {
+            return false;
+        }
+        let data = json!({"grant_id": grant_id, "status": status}).to_string();
+        self.relay_events.push((channel, data));
+        true
+    }
+}
+
+impl FakeMeros {
+    /// Finds the fake relay while [`FakeState::relay_advertised`] is set.
+    #[cfg(feature = "channel")]
+    pub fn relay_finder(self: &Arc<Self>) -> Arc<dyn crate::channel::RelayFinder> {
+        let fake = self.clone();
+        fake_relay_finder(Arc::new(move |f: &mut dyn FnMut(&mut FakeState)| {
+            f(&mut fake.state())
+        }))
+    }
+}
+
+/// The fake relay, when advertised, on a fake whose state `access` reaches.
+#[cfg(feature = "channel")]
+pub fn fake_relay_finder(access: FakeStateAccess) -> Arc<dyn crate::channel::RelayFinder> {
+    Arc::new(FakeRelayFinder { access })
+}
+
+#[cfg(feature = "channel")]
+struct FakeRelayFinder {
+    access: FakeStateAccess,
+}
+
+#[cfg(feature = "channel")]
+impl crate::channel::RelayFinder for FakeRelayFinder {
+    fn find(&self) -> BoxFuture<'_, Option<crate::channel::RelayEndpoint>> {
+        let mut id = None;
+        (self.access)(&mut |st| id = st.relay_advertised.clone());
+        Box::pin(async move {
+            Some(crate::channel::RelayEndpoint {
+                relay_device_id: id?,
+                host: RELAY_HOST.into(),
+                port: RELAY_PORT,
+                path: "/relay/v1".into(),
+                key: RELAY_KEY.into(),
+            })
         })
     }
 }

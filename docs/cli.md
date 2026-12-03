@@ -598,7 +598,7 @@ Keeps the instance on its channel, so a role change reaches it at once
 instead of at the next sign-in. It runs until the process ends, or for
 `duration` seconds when given, and prints one JSON object per line as things
 happen, then `{"ok": true, "event": "stopped"}`. Input: `product`, `keys`,
-`duration?`.
+`duration?`, `relay?`.
 
 It finds the socket in the issuer's discovery (`meros_instance_channel`),
 connects (Pusher protocol 7), joins the instance's private channel with a
@@ -608,9 +608,26 @@ it was away aren't replayed. It reconnects on its own, backing off up to a
 minute. The state directory is locked only while something is written, so
 other calls run meanwhile.
 
+**Through the venue's relay.** With `relay` `"auto"` (the default) it first
+looks for a relay on the LAN (DNS-SD `_meros-relay._tcp`, up to 3 seconds).
+When one is found it hands the relay the grant kept for it (making one, and
+reporting `grant.made`, when there is none or it's within seven days of
+expiring), connects to the relay's own socket, joins
+`private-relay.{product}.{device_id}` with the relay's `channel-auth`, and
+catches up through the relay, which passes the signed members call to
+meros.co unchanged; the instance needs no way to meros.co of its own. The
+relay forwards meros.co's messages unchanged and they're verified exactly as
+direct ones. When no relay is found, or it refuses (an expired or revoked
+grant is renewed once first), it reports `disconnected` and goes direct at
+once, looking for the relay again after five minutes. `"off"` never looks;
+`{"id", "host", "port", "path", "key"}` uses that relay without looking.
+The relay's certificate isn't checked: only what's signed is trusted.
+
 | `event` | Fields | Means |
 |---|---|---|
-| `connected` | `socket_id`, `channel` | Joined the channel |
+| `connected` | `socket_id`, `channel`, `relay` | Joined the channel: direct (`relay` null), or through the relay with that device id |
+| `grant.made` | As `instance.relay.grant` | A grant was made for the relay found, and kept |
+| `relay.status` | `grant_id`, `status` | The relay's own, unsigned word: `joined` (a catch-up follows), `grant_expired` or `grant_revoked` (a new grant follows), `disconnected` (the relay lost meros.co and rejoins by itself) |
 | `members` | The `instance.members` view, `via`, `unchanged`, `kept` | A verified statement: `via` is `catch_up`, `members.updated` (the members or roles changed) or `statement.renewed` (the same list, good for seven more days). It's kept in `members.json` unless a newer one is (`kept`) |
 | `relay.revoked` | `grant_id`, `relay_device_id` | A relay grant was revoked; it's dropped from the kept grants. `relay_device_id` is null when the relay never used the grant |
 | `ignored` | `type` | A verified message of a type this helper doesn't know |
@@ -680,13 +697,15 @@ never sent to Meros by the instance.
 - `instance.relay.revoke`: input `grant_id`, or `relay_device_id` for the
   kept one. Meros refuses the grant from then on and tells the channel
   `relay.revoked`, so the relay leaves. Returns `{"revoked": true,
-  grant_id}`. Exit 1 `invalid_request` (403) for another instance's grant.
+  grant_id, via}`: `via` is `direct`, or `relay` when meros.co couldn't be
+  reached and the relay holding the grant (found on the LAN) passed the
+  signed call on. Exit 1 `invalid_request` (403) for another instance's
+  grant.
 - `instance.relay.list`: the kept grants, as above, under `grants`.
   Read-only.
 
-Receiving messages through the relay isn't built yet: the relay's side of
-the LAN is still being defined. `instance.message` already verifies a
-message however it arrived.
+`instance.channel` makes and hands over the grant itself when it finds a
+relay. `instance.message` verifies a message however it arrived.
 
 ## Device licenses
 
@@ -916,6 +935,7 @@ real binary without writing its own fake.
 | `fake.members_updated` | `product`, `device_id`, `type?` | Sends the instance its current statement as `members.updated` (or `statement.renewed`) on its channel. Returns `{sent}`: false when no `instance.channel` is connected, and then the message is lost, as on Meros |
 | `fake.instance_message` | `product`, `device_id`, `type`, `body?` | Sends any message type, signed, to the instance's channel. Returns `{sent}` |
 | `fake.channel_drop` | | Closes every channel connection, as a dropped network does |
+| `fake.relay_status` | `product`, `device_id`, `status` | The fake relay's own `relay.grant` event (`joined`, `grant_expired`, `grant_revoked`, `disconnected`) to an instance on its socket; the two refusals also drop the grant there. Returns `{sent}` |
 
 Useful knobs for `fake.set`:
 
@@ -936,7 +956,11 @@ Useful knobs for `fake.set`:
   instance gets none), `member_roles`, `instance_members` (the version
   follows their content), `devices` (id → pubkey: the instance must be
   known), `channel` (false: no channel in discovery), `revoked_grants`,
-  `relay_products` (the products allowed to call `relay-auth`);
+  `relay_products` (the products allowed to call `relay-auth`),
+  `relay_advertised` (a relay device id: a relay on the LAN at
+  `relay.fake.test`, which `instance.channel` finds), `relay_up` (false: the
+  relay answers `relay_unavailable`), `meros_unreachable` (every call but
+  the relay's fails as offline);
   - `sso_audiences`, `sso_sub`;
 - device registration: `registered_devices` (id → `[pubkey, account]`),
   `devices_scope` (false refuses with `insufficient_scope`);

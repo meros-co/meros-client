@@ -148,6 +148,7 @@ pub const COMMANDS: &[&str] = &[
     "fake.instance_message",
     "fake.members_updated",
     "fake.channel_drop",
+    "fake.relay_status",
 ];
 
 /// Commands that run until stopped and report as they go: one JSON object
@@ -417,6 +418,14 @@ fn fake_command(
                 .unwrap_or("members.updated")
                 .to_string();
             let sent = fake.push_members(&text("product")?, &text("device_id")?, &kind);
+            Ok(json!({"sent": sent}))
+        }
+        "fake.relay_status" => {
+            let sent = fake.state().send_relay_status(
+                &text("product")?,
+                &text("device_id")?,
+                &text("status")?,
+            );
             Ok(json!({"sent": sent}))
         }
         "fake.channel_drop" => {
@@ -1776,10 +1785,45 @@ impl Ctx {
                         return Err(bad_input("Give `grant_id` or `relay_device_id`."));
                     }
                 };
-                client.revoke_relay_grant(&grant_id).await?;
+                // Direct, or, with no way to the issuer, through the relay
+                // holding the grant.
+                let via = match client.revoke_relay_grant(&grant_id).await {
+                    Ok(()) => "direct",
+                    Err(e) if e.offline() => {
+                        let relay_id = grants
+                            .iter()
+                            .find(|g| g.grant_id == grant_id)
+                            .map(|g| g.relay_device_id.clone())
+                            .or_else(|| self.opt("relay_device_id"))
+                            .ok_or(e.clone())?;
+                        let (finder, transport): (
+                            Arc<dyn crate::channel::RelayFinder>,
+                            Arc<dyn Transport>,
+                        ) = match &self.fake {
+                            Some(f) => (f.relay_finder(), self.transport.clone()),
+                            None => (
+                                Arc::new(crate::channel::MdnsRelayFinder {
+                                    timeout: std::time::Duration::from_secs(3),
+                                    relay_device_id: Some(relay_id.clone()),
+                                }),
+                                crate::channel::lan_transport(),
+                            ),
+                        };
+                        let ep = finder
+                            .find()
+                            .await
+                            .filter(|ep| ep.relay_device_id == relay_id)
+                            .ok_or(e)?;
+                        client
+                            .revoke_relay_grant_through(&ep.link(transport), &grant_id)
+                            .await?;
+                        "relay"
+                    }
+                    Err(e) => return Err(e),
+                };
                 grants.retain(|g| g.grant_id != grant_id);
                 save(&grants)?;
-                Ok(json!({"revoked": true, "grant_id": grant_id}))
+                Ok(json!({"revoked": true, "grant_id": grant_id, "via": via}))
             }
             "relay.list" => Ok(json!({
                 "grants": grants.iter().map(|g| grant_view(g, now, None)).collect::<Vec<_>>(),
@@ -3076,6 +3120,61 @@ fn with_fake_file<R>(
     Ok(r)
 }
 
+/// Relay grants in the state directory's `relay-grants.json`, locked only
+/// for each read or write.
+struct FileGrants {
+    dir: String,
+    input: Map<String, Value>,
+}
+
+impl FileGrants {
+    fn with(&self, f: impl FnOnce(&mut Vec<crate::RelayGrant>) -> bool) {
+        let Ok(source) = KeySource::from_input(&self.input, &self.dir) else {
+            return;
+        };
+        let Ok(state) = State::open(&self.dir, &source) else {
+            return;
+        };
+        let mut grants: Vec<crate::RelayGrant> = state
+            .read_json(RELAY_GRANTS)
+            .and_then(|v| serde_json::from_value(v["grants"].clone()).ok())
+            .unwrap_or_default();
+        if f(&mut grants) {
+            let _ = state.write_json(RELAY_GRANTS, &json!({"grants": grants}));
+        }
+    }
+}
+
+impl crate::channel::GrantStore for FileGrants {
+    fn get(&self, relay_device_id: &str) -> Option<crate::RelayGrant> {
+        let mut found = None;
+        self.with(|g| {
+            found = g
+                .iter()
+                .find(|x| x.relay_device_id == relay_device_id)
+                .cloned();
+            false
+        });
+        found
+    }
+
+    fn put(&self, grant: crate::RelayGrant) {
+        self.with(|g| {
+            g.retain(|x| x.relay_device_id != grant.relay_device_id);
+            g.push(grant);
+            true
+        });
+    }
+
+    fn remove(&self, grant_id: &str) {
+        self.with(|g| {
+            let before = g.len();
+            g.retain(|x| x.grant_id != grant_id);
+            g.len() != before
+        });
+    }
+}
+
 /// The fake kept in a state directory, loaded and saved for each request,
 /// so other calls can change it while a stream runs.
 struct FileFake {
@@ -3089,11 +3188,11 @@ impl Transport for FileFake {
     ) -> BoxFuture<'_, Result<crate::HttpResponse, Error>> {
         let r = with_fake_file(&self.dir, |st| {
             let fake = crate::fake::FakeMeros::with_state(std::mem::take(st));
-            let response = fake.handle(request);
+            let response = fake.answer(request);
             *st = std::mem::take(&mut *fake.state());
             response
         });
-        Box::pin(async move { r })
+        Box::pin(async move { r? })
     }
 }
 
@@ -3149,7 +3248,50 @@ async fn channel_stream(
         ),
     };
     let fake = input.get("issuer").and_then(|v| v.as_str()) == Some(FAKE_ISSUER);
-    let (transport, connector): (Arc<dyn Transport>, Arc<dyn crate::channel::Connector>) = if fake {
+    // `relay`: "auto" (the default: the venue's relay when one is found),
+    // "off", or the relay itself.
+    let known_relay = match input.get("relay") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "auto" => None,
+        Some(Value::String(s)) if s == "off" => Some(None),
+        Some(Value::Object(r)) => {
+            let text = |k: &str| {
+                r.get(k)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let txt: HashMap<String, String> = [
+                ("v", "1".to_string()),
+                ("id", text("id")),
+                ("key", text("key")),
+                ("path", text("path")),
+            ]
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+            let port = r.get("port").and_then(|v| v.as_u64()).unwrap_or(443) as u16;
+            let ep = crate::channel::RelayEndpoint::from_record(&text("host"), port, &txt)
+                .ok_or_else(|| {
+                    bad_input("`relay` needs `id`, `host` and `key` (and `port`, `path`).")
+                })?;
+            Some(Some(ep))
+        }
+        _ => {
+            return Err(bad_input(
+                "`relay` is \"auto\", \"off\" or the relay's {id, host, port, path, key}.",
+            ));
+        }
+    };
+    type Parts = (
+        Arc<dyn Transport>,
+        Arc<dyn crate::channel::Connector>,
+        Arc<dyn crate::channel::RelayFinder>,
+        Arc<dyn Transport>,
+        Arc<dyn crate::channel::Connector>,
+    );
+    let (transport, connector, finder, relay_transport, relay_connector): Parts = if fake {
         create_private_dir(Path::new(&dir)).map_err(state_error)?;
         input.insert("issuer".into(), json!(FAKE_ORIGIN));
         let at = PathBuf::from(&dir);
@@ -3157,14 +3299,41 @@ async fn channel_stream(
             Arc::new(move |f: &mut dyn FnMut(&mut crate::fake::FakeState)| {
                 let _ = with_fake_file(&at, |st| f(st));
             });
+        let file: Arc<dyn Transport> = Arc::new(FileFake {
+            dir: PathBuf::from(&dir),
+        });
+        let sockets = crate::fake::fake_connector(access.clone());
         (
-            Arc::new(FileFake {
-                dir: PathBuf::from(&dir),
-            }),
-            crate::fake::fake_connector(access),
+            file.clone(),
+            sockets.clone(),
+            crate::fake::fake_relay_finder(access),
+            file,
+            sockets,
         )
     } else {
-        (transport, Arc::new(WsConnector::new()))
+        (
+            transport,
+            Arc::new(WsConnector::new()),
+            Arc::new(crate::channel::MdnsRelayFinder::new()),
+            crate::channel::lan_transport(),
+            Arc::new(WsConnector::lan()),
+        )
+    };
+    let path = match known_relay {
+        Some(None) => crate::channel::ChannelPath::Direct,
+        found => crate::channel::ChannelPath::Relay(Arc::new(crate::channel::RelayOptions {
+            finder: match found {
+                Some(Some(ep)) => Arc::new(crate::channel::KnownRelay(Some(ep))),
+                _ => finder,
+            },
+            transport: relay_transport,
+            connector: relay_connector,
+            grants: Arc::new(FileGrants {
+                dir: dir.clone(),
+                input: input.clone(),
+            }),
+            retry_after: std::time::Duration::from_secs(300),
+        })),
     };
     let source = KeySource::from_input(input, &dir)?;
 
@@ -3193,7 +3362,7 @@ async fn channel_stream(
     };
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let channel = InstanceChannel::new(client, connector);
+    let channel = InstanceChannel::new(client, connector).with_path(path);
     let task = tokio::spawn(async move { channel.run(version, tx).await });
     let deadline = duration.map(|d| tokio::time::Instant::now() + d);
     loop {
@@ -3206,8 +3375,20 @@ async fn channel_stream(
         };
         let Some(update) = update else { break };
         let out = match update {
-            ChannelUpdate::Connected { socket_id, channel } => {
-                json!({"event": "connected", "socket_id": socket_id, "channel": channel})
+            ChannelUpdate::Connected {
+                socket_id,
+                channel,
+                relay,
+            } => {
+                json!({"event": "connected", "socket_id": socket_id, "channel": channel, "relay": relay})
+            }
+            ChannelUpdate::RelayStatus { grant_id, status } => {
+                json!({"event": "relay.status", "grant_id": grant_id, "status": status})
+            }
+            ChannelUpdate::GrantMade { grant } => {
+                let mut v = grant_view(&grant, unix_now(), Some(true));
+                v["event"] = json!("grant.made");
+                v
             }
             ChannelUpdate::Members { answer, via } => {
                 let state = State::open(&dir, &source)?;

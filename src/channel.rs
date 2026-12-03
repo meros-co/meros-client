@@ -12,25 +12,33 @@
 //! client doesn't know are reported as ignored. It reconnects on its own,
 //! backing off, until the receiver of its updates is dropped.
 //!
-//! This is the direct path. An instance can instead hand its venue's relay
-//! a [`RelayGrant`](crate::RelayGrant) and receive the same
-//! messages through it; the relay's side of the LAN isn't defined yet, so
-//! [`ChannelPath`] has only [`ChannelPath::Direct`] for now. Whatever the
-//! path, a message is checked by [`InstanceClient::accept_message`], so a
-//! relay can pass messages on but can't forge or redirect them.
+//! With [`ChannelPath::Relay`] it goes through the venue's relay when one is
+//! found on the LAN (DNS-SD `_meros-relay._tcp`, see [`RelayFinder`]): it
+//! hands the relay its [`RelayGrant`], joins the relay's
+//! own Pusher socket with the relay's `channel-auth`, and catches up through
+//! the relay's `members`, which passes the signed call to meros.co
+//! unchanged. The relay forwards meros.co's messages unchanged, and they are
+//! verified exactly as direct ones, so a relay can pass messages on but
+//! can't forge or redirect them; its own unsigned `relay.grant` event is
+//! only a hint (catch up, renew the grant). When no relay is found, or it
+//! refuses, the channel goes direct, and tries the relay again after
+//! [`RelayOptions::retry_after`].
 //!
 //! The socket itself is behind [`Connector`]: [`WsConnector`] connects for
 //! real, and the fake (feature `fake`) has its own in memory.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::Error;
-use crate::http::BoxFuture;
-use crate::instance::{ChannelMessage, InstanceClient, MembersAnswer};
+use crate::http::{BoxFuture, Transport, unix_now};
+use crate::instance::{
+    ChannelMessage, InstanceClient, MembersAnswer, RELAY_GRANT_MAX_LIFETIME, RelayGrant, RelayLink,
+};
 
 /// One open WebSocket, text frames only.
 pub trait Socket: Send {
@@ -47,12 +55,177 @@ pub trait Connector: Send + Sync {
 }
 
 /// How the instance reaches its channel.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub enum ChannelPath {
     /// Its own WebSocket to meros.co.
     #[default]
     Direct,
+    /// Through the venue's relay when one is found and accepts the grant;
+    /// direct otherwise.
+    Relay(Arc<RelayOptions>),
+}
+
+impl std::fmt::Debug for ChannelPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChannelPath::Direct => f.write_str("Direct"),
+            ChannelPath::Relay(_) => f.write_str("Relay"),
+        }
+    }
+}
+
+/// The DNS-SD service a relay advertises.
+pub const RELAY_SERVICE: &str = "_meros-relay._tcp.local.";
+
+/// A relay on the LAN, from its DNS-SD record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayEndpoint {
+    /// Its Meros device id (TXT `id`): the grant's `relay_device_id`.
+    pub relay_device_id: String,
+    /// An address it answered from: an IP address or a host name.
+    pub host: String,
+    pub port: u16,
+    /// The base of its calls (TXT `path`), such as `/relay/v1`.
+    pub path: String,
+    /// The Pusher app key of its socket (TXT `key`).
+    pub key: String,
+}
+
+impl RelayEndpoint {
+    /// From the record's address, port and TXT values; None unless it's
+    /// version 1 with an `id` and a `key`.
+    pub fn from_record(host: &str, port: u16, txt: &HashMap<String, String>) -> Option<Self> {
+        let get = |k: &str| {
+            txt.get(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        if get("v").as_deref() != Some("1") || host.is_empty() || port == 0 {
+            return None;
+        }
+        let path = get("path").unwrap_or_else(|| "/relay/v1".into());
+        if !path.starts_with('/') {
+            return None;
+        }
+        Some(RelayEndpoint {
+            relay_device_id: get("id")?,
+            host: host.to_string(),
+            port,
+            path: path.trim_end_matches('/').to_string(),
+            key: get("key")?,
+        })
+    }
+
+    fn authority(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// `https://{host}:{port}{path}`, the base of its calls.
+    pub fn base_url(&self) -> String {
+        format!("https://{}{}", self.authority(), self.path)
+    }
+
+    /// Its Pusher protocol 7 socket.
+    pub fn socket_url(&self) -> String {
+        format!(
+            "wss://{}/app/{}?protocol=7&client=meros-client&version=1",
+            self.authority(),
+            self.key
+        )
+    }
+
+    /// Its calls, through `transport`.
+    pub fn link(&self, transport: Arc<dyn Transport>) -> RelayLink {
+        RelayLink {
+            base_url: self.base_url(),
+            transport,
+        }
+    }
+}
+
+/// Finds the venue's relay.
+pub trait RelayFinder: Send + Sync {
+    /// A relay advertising itself now, if any.
+    fn find(&self) -> BoxFuture<'_, Option<RelayEndpoint>>;
+}
+
+/// A relay the app already knows (or none): no search.
+pub struct KnownRelay(pub Option<RelayEndpoint>);
+
+impl RelayFinder for KnownRelay {
+    fn find(&self) -> BoxFuture<'_, Option<RelayEndpoint>> {
+        let r = self.0.clone();
+        Box::pin(async move { r })
+    }
+}
+
+/// Where the instance keeps its relay grants, one per relay, across runs.
+pub trait GrantStore: Send + Sync {
+    /// The grant held for the relay with this device id.
+    fn get(&self, relay_device_id: &str) -> Option<RelayGrant>;
+    /// Keeps a grant, replacing the one for the same relay.
+    fn put(&self, grant: RelayGrant);
+    /// Drops a grant (revoked).
+    fn remove(&self, grant_id: &str);
+}
+
+/// Grants kept in memory only.
+#[derive(Default)]
+pub struct MemoryGrants(Mutex<Vec<RelayGrant>>);
+
+impl GrantStore for MemoryGrants {
+    fn get(&self, relay_device_id: &str) -> Option<RelayGrant> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|g| g.relay_device_id == relay_device_id)
+            .cloned()
+    }
+
+    fn put(&self, grant: RelayGrant) {
+        let mut all = self.0.lock().unwrap();
+        all.retain(|g| g.relay_device_id != grant.relay_device_id);
+        all.push(grant);
+    }
+
+    fn remove(&self, grant_id: &str) {
+        self.0.lock().unwrap().retain(|g| g.grant_id != grant_id);
+    }
+}
+
+/// How the channel finds and reaches the venue's relay.
+pub struct RelayOptions {
+    pub finder: Arc<dyn RelayFinder>,
+    /// The relay's calls. Its certificate may be self-signed (see
+    /// [`lan_transport`]).
+    pub transport: Arc<dyn Transport>,
+    /// The relay's socket ([`WsConnector::lan`]).
+    pub connector: Arc<dyn Connector>,
+    pub grants: Arc<dyn GrantStore>,
+    /// After the relay fails or refuses, how long to stay direct before
+    /// looking for it again.
+    pub retry_after: Duration,
+}
+
+impl RelayOptions {
+    /// DNS-SD discovery, and the relay reached over HTTPS and WSS without
+    /// checking its certificate.
+    #[cfg(all(feature = "mdns", feature = "reqwest"))]
+    pub fn lan(grants: Arc<dyn GrantStore>) -> RelayOptions {
+        RelayOptions {
+            finder: Arc::new(MdnsRelayFinder::new()),
+            transport: lan_transport(),
+            connector: Arc::new(WsConnector::lan()),
+            grants,
+            retry_after: Duration::from_secs(300),
+        }
+    }
 }
 
 /// Where a members statement came from.
@@ -79,8 +252,13 @@ impl Via {
 /// What the channel reports.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChannelUpdate {
-    /// Subscribed to the instance's channel on this socket.
-    Connected { socket_id: String, channel: String },
+    /// Subscribed to the instance's channel on this socket: directly, or
+    /// through the relay with this device id.
+    Connected {
+        socket_id: String,
+        channel: String,
+        relay: Option<String>,
+    },
     /// A verified members statement, newer than any reported before.
     Members {
         answer: Box<MembersAnswer>,
@@ -91,12 +269,20 @@ pub enum ChannelUpdate {
         grant_id: String,
         relay_device_id: Option<String>,
     },
+    /// The relay's own, unsigned word on the grant: `joined`,
+    /// `grant_expired`, `grant_revoked` or `disconnected` (it lost meros.co
+    /// and rejoins by itself). Acted on already: a catch-up after `joined`,
+    /// a new grant after the other two.
+    RelayStatus { grant_id: String, status: String },
+    /// A grant was made for a relay (and kept in the [`GrantStore`]).
+    GrantMade { grant: Box<RelayGrant> },
     /// A verified message of a type this client doesn't know.
     Ignored { kind: String },
     /// A message that didn't verify, dropped.
     Refused { reason: String },
     /// The connection ended or couldn't be made; the next try is in
-    /// `retry_in`. `not_configured` means meros.co has no channel yet.
+    /// `retry_in`. `not_configured` means meros.co has no channel yet. A
+    /// relay that failed or refused is followed at once by the direct path.
     Disconnected { error: Error, retry_in: Duration },
 }
 
@@ -145,6 +331,21 @@ enum Retry {
     Now,
     /// After [`ChannelOptions::unavailable_retry`].
     Later,
+    /// The relay failed or refused: direct, at once.
+    Fallback,
+}
+
+/// The way one connection goes.
+enum Plan<'a> {
+    Direct,
+    Relay(&'a RelayOptions, RelayEndpoint),
+}
+
+/// The relay's side of a session: its calls and the grant it holds.
+struct RelaySide<'a> {
+    options: &'a RelayOptions,
+    endpoint: RelayEndpoint,
+    link: RelayLink,
 }
 
 impl InstanceChannel {
@@ -175,15 +376,26 @@ impl InstanceChannel {
             iat: i64::MIN,
         };
         let mut delay = self.options.min_retry;
+        let mut relay_held_until: Option<Instant> = None;
         loop {
             if updates.is_closed() {
                 return;
             }
+            let plan = match &self.path {
+                ChannelPath::Direct => Plan::Direct,
+                ChannelPath::Relay(_) if relay_held_until.is_some_and(|t| Instant::now() < t) => {
+                    Plan::Direct
+                }
+                ChannelPath::Relay(o) => match o.finder.find().await {
+                    Some(ep) => Plan::Relay(o, ep),
+                    None => Plan::Direct,
+                },
+            };
             let started = Instant::now();
             let mut subscribed = false;
-            let ended = match self.path {
-                ChannelPath::Direct => self.direct(&mut latest, &updates, &mut subscribed).await,
-            };
+            let ended = self
+                .session(plan, &mut latest, &updates, &mut subscribed)
+                .await;
             let (error, retry) = match ended {
                 Ok(()) | Err(Ended::Stopped) => return,
                 Err(Ended::Error(e, r)) => (e, r),
@@ -195,6 +407,12 @@ impl InstanceChannel {
             let retry_in = match retry {
                 Retry::Now => Duration::ZERO,
                 Retry::Later => self.options.unavailable_retry,
+                Retry::Fallback => {
+                    if let ChannelPath::Relay(o) = &self.path {
+                        relay_held_until = Some(Instant::now() + o.retry_after);
+                    }
+                    Duration::ZERO
+                }
                 Retry::Backoff => {
                     let d = jitter(delay);
                     delay = (delay * 2).min(self.options.max_retry);
@@ -219,66 +437,160 @@ impl InstanceChannel {
         }
     }
 
-    /// One direct connection, until it fails.
-    async fn direct(
+    /// A grant for the relay that it accepts: the kept one, or a new one
+    /// when there is none, it's due, or the relay says it expired or was
+    /// revoked.
+    async fn grant_relay(
         &self,
+        relay: &RelaySide<'_>,
+        updates: &UnboundedSender<ChannelUpdate>,
+        fresh: bool,
+    ) -> Result<RelayGrant, Ended> {
+        let refused = |e: Error| Ended::Error(e, Retry::Fallback);
+        let id = &relay.endpoint.relay_device_id;
+        let mut grant = match relay.options.grants.get(id) {
+            Some(g) if !fresh && !g.due(unix_now()) => Some(g),
+            _ => None,
+        };
+        for _ in 0..2 {
+            let g = match grant.take() {
+                Some(g) => g,
+                None => {
+                    let g = self
+                        .client
+                        .relay_grant(id, RELAY_GRANT_MAX_LIFETIME)
+                        .map_err(refused)?;
+                    relay.options.grants.put(g.clone());
+                    report(
+                        updates,
+                        ChannelUpdate::GrantMade {
+                            grant: Box::new(g.clone()),
+                        },
+                    )?;
+                    g
+                }
+            };
+            match self.client.present_grant(&relay.link, &g).await {
+                Ok(_) => return Ok(g),
+                Err(e) if e.code == "grant_expired" || e.code == "grant_revoked" => {
+                    relay.options.grants.remove(&g.grant_id);
+                    continue;
+                }
+                Err(e) => return Err(refused(e)),
+            }
+        }
+        Err(refused(Error::new(
+            None,
+            "grant_refused",
+            "The relay refused a new grant too.",
+        )))
+    }
+
+    /// One connection, until it fails.
+    async fn session(
+        &self,
+        plan: Plan<'_>,
         latest: &mut Latest,
         updates: &UnboundedSender<ChannelUpdate>,
         subscribed: &mut bool,
     ) -> Result<(), Ended> {
-        let info = match self.client.discover_channel().await {
-            Ok(Some(info)) => info,
-            Ok(None) => {
-                return Err(Ended::Error(
-                    Error::new(
-                        None,
-                        "not_configured",
-                        "meros.co has no instance channel configured.",
-                    ),
-                    Retry::Later,
-                ));
+        // Where to connect, and the relay's side when going through it.
+        let (url, connector, default_activity, relay, info) = match plan {
+            Plan::Direct => {
+                let info = match self.client.discover_channel().await {
+                    Ok(Some(info)) => info,
+                    Ok(None) => {
+                        return Err(Ended::Error(
+                            Error::new(
+                                None,
+                                "not_configured",
+                                "meros.co has no instance channel configured.",
+                            ),
+                            Retry::Later,
+                        ));
+                    }
+                    Err(e) => return Err(Ended::backoff(e)),
+                };
+                (
+                    info.url.clone(),
+                    self.connector.clone(),
+                    info.activity_timeout,
+                    None,
+                    Some(info),
+                )
             }
-            Err(e) => return Err(Ended::backoff(e)),
+            Plan::Relay(options, endpoint) => {
+                let link = endpoint.link(options.transport.clone());
+                let side = RelaySide {
+                    options,
+                    endpoint,
+                    link,
+                };
+                self.grant_relay(&side, updates, false).await?;
+                (
+                    side.endpoint.socket_url(),
+                    options.connector.clone(),
+                    30,
+                    Some(side),
+                    None,
+                )
+            }
         };
-        let mut socket = self
-            .connector
-            .connect(&info.url)
-            .await
-            .map_err(Ended::backoff)?;
+        // Before the subscription, a relay's failure sends the instance
+        // direct.
+        let via_relay = relay.is_some();
+        let early = move |e: Error| {
+            if via_relay {
+                Ended::Error(e, Retry::Fallback)
+            } else {
+                Ended::backoff(e)
+            }
+        };
+        let mut socket = connector.connect(&url).await.map_err(early)?;
         let wait = self.options.pong_timeout;
 
         // pusher:connection_established
         let (socket_id, server_timeout) = loop {
-            let msg = recv_within(socket.as_mut(), wait).await?;
+            let msg = recv_within(socket.as_mut(), wait)
+                .await
+                .map_err(|e| e.or_fallback(via_relay))?;
             match msg.event.as_str() {
                 "pusher:connection_established" => {
                     let data = msg.data();
                     let id = data["socket_id"].as_str().unwrap_or_default().to_string();
                     if id.is_empty() {
-                        return Err(Ended::backoff(protocol("no socket_id")));
+                        return Err(early(protocol("no socket_id")));
                     }
                     break (id, data["activity_timeout"].as_u64());
                 }
-                "pusher:error" => return Err(pusher_error(&msg.data())),
+                "pusher:error" => return Err(pusher_error(&msg.data()).or_fallback(via_relay)),
                 _ => continue,
             }
         };
         let activity = self.options.activity_timeout.unwrap_or_else(|| {
             Duration::from_secs(
                 server_timeout
-                    .unwrap_or(info.activity_timeout)
-                    .min(info.activity_timeout)
+                    .unwrap_or(default_activity)
+                    .min(default_activity)
                     .max(1),
             )
         });
 
         // Authorize and subscribe.
-        let auth = match self.client.channel_auth(&info, &socket_id).await {
-            Ok(a) => a,
-            Err(e) if e.code == "channel_unavailable" || e.code == "not_configured" => {
-                return Err(Ended::Error(e, Retry::Later));
-            }
-            Err(e) => return Err(Ended::backoff(e)),
+        let auth = match (&relay, &info) {
+            (Some(r), _) => self
+                .client
+                .relay_channel_auth(&r.link, &socket_id)
+                .await
+                .map_err(early)?,
+            (None, Some(info)) => match self.client.channel_auth(info, &socket_id).await {
+                Ok(a) => a,
+                Err(e) if e.code == "channel_unavailable" || e.code == "not_configured" => {
+                    return Err(Ended::Error(e, Retry::Later));
+                }
+                Err(e) => return Err(Ended::backoff(e)),
+            },
+            (None, None) => unreachable!("a direct plan has its discovery"),
         };
         send(
             socket.as_mut(),
@@ -286,17 +598,19 @@ impl InstanceChannel {
         )
         .await?;
         loop {
-            let msg = recv_within(socket.as_mut(), wait).await?;
+            let msg = recv_within(socket.as_mut(), wait)
+                .await
+                .map_err(|e| e.or_fallback(via_relay))?;
             match msg.event.as_str() {
                 "pusher_internal:subscription_succeeded" if msg.channel == auth.channel => break,
                 "pusher:subscription_error" => {
-                    return Err(Ended::backoff(Error::new(
+                    return Err(early(Error::new(
                         None,
                         "subscription_refused",
                         format!("The channel refused the subscription: {}", msg.data()),
                     )));
                 }
-                "pusher:error" => return Err(pusher_error(&msg.data())),
+                "pusher:error" => return Err(pusher_error(&msg.data()).or_fallback(via_relay)),
                 "pusher:ping" => {
                     send(socket.as_mut(), json!({"event": "pusher:pong", "data": {}})).await?
                 }
@@ -309,14 +623,12 @@ impl InstanceChannel {
             ChannelUpdate::Connected {
                 socket_id: socket_id.clone(),
                 channel: auth.channel.clone(),
+                relay: relay.as_ref().map(|r| r.endpoint.relay_device_id.clone()),
             },
         )?;
 
         // Catch up on anything sent while away.
-        match self.client.members(latest.version.as_deref()).await {
-            Ok(answer) => latest.report(updates, answer, Via::CatchUp)?,
-            Err(e) => return Err(Ended::backoff(e)),
-        }
+        self.catch_up(relay.as_ref(), latest, updates).await?;
 
         // Messages, pinging when it goes quiet.
         let mut last = Instant::now();
@@ -354,6 +666,28 @@ impl InstanceChannel {
                 "pusher:error" => return Err(pusher_error(&msg.data())),
                 e if e.starts_with("pusher:") || e.starts_with("pusher_internal:") => {}
                 _ if msg.channel != auth.channel => {}
+                // The relay's own word, unsigned: a hint, never membership.
+                "relay.grant" if relay.is_some() => {
+                    let Some(r) = relay.as_ref() else { continue };
+                    let data = msg.data();
+                    let status = data["status"].as_str().unwrap_or_default().to_string();
+                    report(
+                        updates,
+                        ChannelUpdate::RelayStatus {
+                            grant_id: data["grant_id"].as_str().unwrap_or_default().to_string(),
+                            status: status.clone(),
+                        },
+                    )?;
+                    match status.as_str() {
+                        "joined" => self.catch_up(Some(r), latest, updates).await?,
+                        "grant_expired" | "grant_revoked" => {
+                            // A refusal of the new grant sends the instance
+                            // direct.
+                            self.grant_relay(r, updates, true).await?;
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {
                     let data = msg.data();
                     let Some(token) = data["message"].as_str() else {
@@ -375,13 +709,33 @@ impl InstanceChannel {
                         Ok(ChannelMessage::RelayRevoked {
                             grant_id,
                             relay_device_id,
-                        }) => report(
-                            updates,
-                            ChannelUpdate::RelayRevoked {
-                                grant_id,
-                                relay_device_id,
-                            },
-                        )?,
+                        }) => {
+                            if let ChannelPath::Relay(o) = &self.path {
+                                o.grants.remove(&grant_id);
+                            }
+                            let ours = relay.as_ref().is_some_and(|r| {
+                                relay_device_id.as_deref()
+                                    == Some(r.endpoint.relay_device_id.as_str())
+                            });
+                            report(
+                                updates,
+                                ChannelUpdate::RelayRevoked {
+                                    grant_id,
+                                    relay_device_id,
+                                },
+                            )?;
+                            // The relay leaves the channel: go direct.
+                            if ours {
+                                return Err(Ended::Error(
+                                    Error::new(
+                                        None,
+                                        "grant_revoked",
+                                        "The relay grant was revoked.",
+                                    ),
+                                    Retry::Fallback,
+                                ));
+                            }
+                        }
                         Ok(ChannelMessage::Other(m)) => {
                             report(updates, ChannelUpdate::Ignored { kind: m.kind })?
                         }
@@ -389,6 +743,30 @@ impl InstanceChannel {
                     }
                 }
             }
+        }
+    }
+
+    /// The members catch-up: direct, or through the relay.
+    async fn catch_up(
+        &self,
+        relay: Option<&RelaySide<'_>>,
+        latest: &mut Latest,
+        updates: &UnboundedSender<ChannelUpdate>,
+    ) -> Result<(), Ended> {
+        let answer = match relay {
+            None => self.client.members(latest.version.as_deref()).await,
+            Some(r) => {
+                self.client
+                    .members_through(&r.link, latest.version.as_deref())
+                    .await
+            }
+        };
+        match answer {
+            Ok(a) => latest.report(updates, a, Via::CatchUp),
+            // A relay that can't pass the catch-up on sends the instance
+            // direct.
+            Err(e) if relay.is_some() => Err(Ended::Error(e, Retry::Fallback)),
+            Err(e) => Err(Ended::backoff(e)),
         }
     }
 }
@@ -430,6 +808,14 @@ enum Ended {
 impl Ended {
     fn backoff(e: Error) -> Ended {
         Ended::Error(e, Retry::Backoff)
+    }
+
+    /// On the relay's socket, before the subscription: go direct instead.
+    fn or_fallback(self, relay: bool) -> Ended {
+        match self {
+            Ended::Error(e, _) if relay => Ended::Error(e, Retry::Fallback),
+            other => other,
+        }
     }
 }
 
@@ -515,13 +901,85 @@ fn jitter(d: Duration) -> Duration {
 // ───────────────────────────── The WebSocket ─────────────────────────────
 
 /// Real WebSockets (`ws://` and `wss://`), TLS with rustls and the webpki
-/// roots.
+/// roots, or ([`lan`](Self::lan)) without checking the certificate.
 #[derive(Default)]
-pub struct WsConnector;
+pub struct WsConnector {
+    any_certificate: bool,
+}
 
 impl WsConnector {
     pub fn new() -> WsConnector {
-        WsConnector
+        WsConnector::default()
+    }
+
+    /// For a relay on the LAN, whose certificate may be self-signed: any
+    /// certificate is taken (the handshake's signature is still checked).
+    /// What comes over it is trusted only because it is signed.
+    pub fn lan() -> WsConnector {
+        WsConnector {
+            any_certificate: true,
+        }
+    }
+}
+
+/// The relay's HTTPS calls, without checking its certificate (see
+/// [`WsConnector::lan`]).
+#[cfg(feature = "reqwest")]
+pub fn lan_transport() -> Arc<dyn Transport> {
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_default();
+    Arc::new(crate::ReqwestTransport::with_client(client))
+}
+
+/// Takes any certificate, still checking the handshake's signatures.
+#[derive(Debug)]
+struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -533,15 +991,20 @@ struct WsSocket(Ws);
 impl Connector for WsConnector {
     fn connect<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Box<dyn Socket>, Error>> {
         Box::pin(async move {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| Error::network(format!("TLS: {e}")))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| Error::network(format!("TLS: {e}")))?;
+            let tls = if self.any_certificate {
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+                    .with_no_client_auth()
+            } else {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                builder.with_root_certificates(roots).with_no_client_auth()
+            };
             let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
                 url,
                 None,
@@ -581,5 +1044,129 @@ impl Socket for WsSocket {
                 }
             }
         })
+    }
+}
+
+// ───────────────────────────── Finding the relay ─────────────────────────────
+
+/// Finds the relay by DNS-SD (`_meros-relay._tcp`), waiting up to `timeout`
+/// for one to answer (feature `mdns`). With `relay_device_id`, only that
+/// relay. Prefers an IPv4 address.
+#[cfg(feature = "mdns")]
+pub struct MdnsRelayFinder {
+    pub timeout: Duration,
+    pub relay_device_id: Option<String>,
+}
+
+#[cfg(feature = "mdns")]
+impl MdnsRelayFinder {
+    pub fn new() -> MdnsRelayFinder {
+        MdnsRelayFinder {
+            timeout: Duration::from_secs(3),
+            relay_device_id: None,
+        }
+    }
+}
+
+#[cfg(feature = "mdns")]
+impl Default for MdnsRelayFinder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "mdns")]
+impl RelayFinder for MdnsRelayFinder {
+    fn find(&self) -> BoxFuture<'_, Option<RelayEndpoint>> {
+        Box::pin(async move {
+            use mdns_sd::{ServiceDaemon, ServiceEvent};
+            let daemon = ServiceDaemon::new().ok()?;
+            let Ok(events) = daemon.browse(RELAY_SERVICE) else {
+                let _ = daemon.shutdown();
+                return None;
+            };
+            let deadline = tokio::time::Instant::now() + self.timeout;
+            let found = loop {
+                match tokio::time::timeout_at(deadline, events.recv_async()).await {
+                    Ok(Ok(ServiceEvent::ServiceResolved(s))) => {
+                        let mut ips: Vec<std::net::IpAddr> =
+                            s.addresses.iter().map(|a| a.to_ip_addr()).collect();
+                        ips.sort_by_key(|ip| !ip.is_ipv4());
+                        let Some(ip) = ips.into_iter().find(|ip| match ip {
+                            std::net::IpAddr::V4(_) => true,
+                            // A link-local IPv6 address needs its zone.
+                            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+                        }) else {
+                            continue;
+                        };
+                        let txt = s.txt_properties.clone().into_property_map_str();
+                        let Some(ep) = RelayEndpoint::from_record(&ip.to_string(), s.port, &txt)
+                        else {
+                            continue;
+                        };
+                        if self
+                            .relay_device_id
+                            .as_ref()
+                            .is_none_or(|id| *id == ep.relay_device_id)
+                        {
+                            break Some(ep);
+                        }
+                    }
+                    Ok(Ok(_)) => continue,
+                    _ => break None,
+                }
+            };
+            let _ = daemon.shutdown();
+            found
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relay_record_needs_version_1_an_id_and_a_key() {
+        let txt = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let ep = RelayEndpoint::from_record(
+            "192.168.1.20",
+            8443,
+            &txt(&[
+                ("v", "1"),
+                ("id", "r-1"),
+                ("path", "/relay/v1/"),
+                ("key", "k"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(ep.base_url(), "https://192.168.1.20:8443/relay/v1");
+        assert_eq!(
+            ep.socket_url(),
+            "wss://192.168.1.20:8443/app/k?protocol=7&client=meros-client&version=1"
+        );
+        let v6 = RelayEndpoint::from_record(
+            "fd00::5",
+            443,
+            &txt(&[("v", "1"), ("id", "r"), ("key", "k")]),
+        )
+        .unwrap();
+        assert_eq!(v6.base_url(), "https://[fd00::5]:443/relay/v1");
+        for bad in [
+            txt(&[("v", "2"), ("id", "r"), ("key", "k")]),
+            txt(&[("v", "1"), ("key", "k")]),
+            txt(&[("v", "1"), ("id", "r")]),
+            txt(&[("v", "1"), ("id", "r"), ("key", "k"), ("path", "relay")]),
+        ] {
+            assert!(
+                RelayEndpoint::from_record("10.0.0.1", 443, &bad).is_none(),
+                "{bad:?}"
+            );
+        }
     }
 }
