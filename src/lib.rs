@@ -13,6 +13,10 @@
 //! - [`MerosCloud`]: profiles, versioned documents, files, accounts,
 //!   entitlements, inventory and login tokens; [`MerosFeeds`] and
 //!   [`verify_pack`] for signed data packs.
+//! - [`InstanceClient`]: cloud-managed users, as the instance: its members
+//!   and roles, relay grants, and verified messages from its channel;
+//!   [`channel::InstanceChannel`] (feature `channel`) keeps it on the
+//!   channel.
 //! - [`SupportApi`], [`SupportInbox`] and [`ReplyTracker`]: support tickets
 //!   and push-token registration.
 //! - [`Emitter`]: the Meros Event Envelope v1, logged locally and delivered
@@ -41,6 +45,9 @@ pub mod support;
 
 #[cfg(feature = "loopback")]
 pub mod loopback;
+
+#[cfg(feature = "channel")]
+pub mod channel;
 
 #[cfg(feature = "cli")]
 pub mod cli;
@@ -73,7 +80,8 @@ pub use events::{
 pub use http::ReqwestTransport;
 pub use http::{BoxFuture, HttpRequest, HttpResponse, Transport};
 pub use instance::{
-    InstanceClient, Member, MemberRole, MembersAnswer, MembersStatement, verify_members,
+    ChannelAuth, ChannelInfo, ChannelMessage, InstanceClient, InstanceMessage, Member, MemberRole,
+    MembersAnswer, MembersStatement, RelayGrant, verify_members, verify_message,
 };
 pub use license::{
     AuthResult, LicenseClient, LicenseConfig, LicenseLink, LicenseSeat, SignInClaim,

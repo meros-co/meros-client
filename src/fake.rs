@@ -237,6 +237,28 @@ pub struct FakeState {
     pub members_enabled: bool,
     pub member_roles: Vec<Value>,
     pub instance_members: Vec<Value>,
+    /// Whether discovery lists `meros_instance_channel`.
+    pub channel: bool,
+    /// The socket URL discovery gives; None is the in-memory one
+    /// ([`CHANNEL_HOST`]).
+    pub channel_url: Option<String>,
+    /// Channels a socket is subscribed to now: a message sent to any other
+    /// is lost, as on meros.co, where messages aren't replayed.
+    pub channel_subscribed: BTreeSet<String>,
+    /// Messages sent and not yet read by their socket: `(channel, event,
+    /// data)`.
+    pub channel_outbox: Vec<(String, String, String)>,
+    /// Raised by [`FakeMeros::drop_channel_sockets`]: sockets opened before
+    /// close.
+    pub channel_epoch: u64,
+    /// Relay grants seen at relay-auth or revoked: grant id to (product,
+    /// instance device id, relay device id).
+    pub relay_grants: BTreeMap<String, (String, String, String)>,
+    /// Revoked relay grant ids.
+    pub revoked_grants: BTreeSet<String>,
+    /// The products that may relay instance channels
+    /// (`/v1/instance/relay-auth`); their own channels can't be relayed.
+    pub relay_products: BTreeSet<String>,
     /// Claims laid over every id_token, to test a client's checks (a
     /// foreign `aud`, a wrong `nonce`, an old `exp`).
     pub id_token_overrides: Map<String, Value>,
@@ -327,6 +349,14 @@ impl Default for FakeState {
             ],
             registered_devices: HashMap::new(),
             devices_scope: true,
+            channel: true,
+            channel_url: None,
+            channel_subscribed: BTreeSet::new(),
+            channel_outbox: Vec::new(),
+            channel_epoch: 0,
+            relay_grants: BTreeMap::new(),
+            revoked_grants: BTreeSet::new(),
+            relay_products: BTreeSet::new(),
             codes: HashMap::new(),
             request_product: "example-app".into(),
             refresh: HashSet::new(),
@@ -670,7 +700,7 @@ impl FakeMeros {
             .collect()
     }
 
-    fn handle(&self, r: HttpRequest) -> HttpResponse {
+    pub(crate) fn handle(&self, r: HttpRequest) -> HttpResponse {
         let mut st = self.state();
         st.requests.push(r.clone());
         let Ok(u) = url::Url::parse(&r.url) else {
@@ -714,6 +744,16 @@ impl FakeMeros {
                         "urn:meros:params:oauth:grant-type:password"],
                     "authorization_response_iss_parameter_supported": st.authorize_iss,
                 });
+                if st.channel {
+                    d["meros_instance_channel"] = json!({
+                        "url": st.channel_url.clone().unwrap_or_else(|| format!(
+                            "wss://{CHANNEL_HOST}/app/{CHANNEL_KEY}?protocol=7&client=meros-client&version=1")),
+                        "auth_endpoint": format!("{issuer}/v1/instance/channel-auth"),
+                        "relay_auth_endpoint": format!("{issuer}/v1/instance/relay-auth"),
+                        "relay_grant_revoke_endpoint": format!("{issuer}/v1/instance/relay-grant/revoke"),
+                        "activity_timeout": 30,
+                    });
+                }
                 if st.par {
                     d["pushed_authorization_request_endpoint"] =
                         json!(format!("{issuer}/oauth/par"));
@@ -765,6 +805,11 @@ impl FakeMeros {
             ["oauth", "par"] if st.par && r.method == "POST" => par(&mut st, &r),
             ["oauth", "token"] => oauth_token(&mut st, &r, &issuer),
             ["v1", "instance", "members"] if r.method == "POST" => instance_members(&mut st, &r),
+            ["v1", "instance", "channel-auth"] if r.method == "POST" => channel_auth(&mut st, &r),
+            ["v1", "instance", "relay-auth"] if r.method == "POST" => relay_auth(&mut st, &r),
+            ["v1", "instance", "relay-grant", "revoke"] if r.method == "POST" => {
+                revoke_relay_grant(&mut st, &r)
+            }
             ["v1", "device", op @ ("register" | "unregister")] if r.method == "POST" => {
                 device_registration(&mut st, &r, op)
             }
@@ -1053,7 +1098,6 @@ fn device_registration(st: &mut FakeState, r: &HttpRequest, op: &str) -> HttpRes
 /// statement when the asked `version` is current. A personally owned
 /// instance, or one whose gate is off, gets `enabled: false` and no members.
 fn instance_members(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
-    use ed25519_dalek::Signer;
     let f: HashMap<String, String> = r.form_fields().into_iter().collect();
     if f.get("product").is_none_or(|p| p.is_empty()) {
         return oauth_err(400, "invalid_request", "Unknown product.");
@@ -1072,7 +1116,29 @@ fn instance_members(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
             "This instance is not activated or registered.",
         );
     }
-    let product = f["product"].clone();
+    let answer = members_answer(
+        st,
+        &f["product"],
+        f.get("device_id").map(String::as_str).unwrap_or_default(),
+        f.get("device_pubkey")
+            .map(String::as_str)
+            .unwrap_or_default(),
+    );
+    if f.get("version").map(String::as_str) == answer["version"].as_str() {
+        return reply(
+            200,
+            json!({"unchanged": true, "version": answer["version"],
+                   "expires_at": answer["expires_at"], "statement": answer["statement"]}),
+        );
+    }
+    reply(200, answer)
+}
+
+/// The members answer for an instance, with its statement signed with the
+/// Server key for seven days: what `/v1/instance/members` answers and
+/// `members.updated` carries.
+fn members_answer(st: &FakeState, product: &str, device_id: &str, pubkey: &str) -> Value {
+    use ed25519_dalek::Signer;
     let account = st.team.clone().unwrap_or_else(|| PERSONAL.to_string());
     let (account_name, _) = account_label(st, &account);
     let enabled = st.members_enabled && st.team.is_some();
@@ -1099,7 +1165,7 @@ fn instance_members(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
     let expires = now + 7 * 86_400;
     let payload = json!({
         "v": 1, "typ": "instance_members", "kid": SERVER_KID,
-        "device_id": f.get("device_id"), "device_pubkey": f.get("device_pubkey"),
+        "device_id": device_id, "device_pubkey": pubkey,
         "product": product, "account_id": account, "account_name": account_name,
         "enabled": enabled, "reason": reason, "roles": st.member_roles,
         "default_role": "operator", "admin_role": "admin", "members": members,
@@ -1112,19 +1178,10 @@ fn instance_members(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
         URL_SAFE_NO_PAD.encode(&bytes),
         URL_SAFE_NO_PAD.encode(sig.to_bytes())
     );
-    if f.get("version") == Some(&version) {
-        return reply(
-            200,
-            json!({"unchanged": true, "version": version, "expires_at": expires, "statement": statement}),
-        );
-    }
-    reply(
-        200,
-        json!({"enabled": enabled, "reason": reason, "account_id": account,
-               "account_name": account_name, "roles": st.member_roles,
-               "default_role": "operator", "admin_role": "admin", "members": members,
-               "version": version, "statement": statement, "expires_at": expires}),
-    )
+    json!({"enabled": enabled, "reason": reason, "account_id": account,
+           "account_name": account_name, "roles": st.member_roles,
+           "default_role": "operator", "admin_role": "admin", "members": members,
+           "version": version, "statement": statement, "expires_at": expires})
 }
 
 /// Whether a redirect host is on the local network: private IPv4, IPv6
@@ -2411,4 +2468,547 @@ fn ingest(st: &mut FakeState, body: &Value) -> HttpResponse {
         202,
         json!({"accepted": accepted, "duplicates": duplicates, "rejected": rejected, "errors": errors}),
     )
+}
+
+// ───────────────────────────── The instance channel ─────────────────────────────
+
+/// The host of the fake's channel socket (in-memory, from
+/// [`FakeMeros::connector`]).
+pub const CHANNEL_HOST: &str = "ws.fake.meros.test";
+/// The fake's Pusher app key.
+pub const CHANNEL_KEY: &str = "fake-key";
+const CHANNEL_SECRET: &str = "fake-secret";
+
+/// An instance's private channel, as meros.co names it.
+pub fn channel_name(product: &str, device_id: &str) -> String {
+    let hash: String = Sha256::digest(format!("{product}|{device_id}").as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("private-instance.{product}.{}", &hash[..40])
+}
+
+/// The fake's channel authorization: `key:hex sha256(secret|socket:channel)`
+/// (meros.co uses an HMAC; only the fake checks this one).
+pub fn channel_signature(socket_id: &str, channel: &str) -> String {
+    let hash: String = Sha256::digest(format!("{CHANNEL_SECRET}|{socket_id}:{channel}").as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{CHANNEL_KEY}:{hash}")
+}
+
+fn socket_id_ok(id: &str) -> bool {
+    id.split_once('.').is_some_and(|(a, b)| {
+        !a.is_empty() && !b.is_empty() && (a.to_string() + b).bytes().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// `POST /v1/instance/channel-auth`, as meros.co: a known instance's signed
+/// call with its socket id.
+fn channel_auth(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
+    let f: HashMap<String, String> = r.form_fields().into_iter().collect();
+    let product = f.get("product").cloned().unwrap_or_default();
+    if product.is_empty() {
+        return oauth_err(400, "invalid_request", "Unknown product.");
+    }
+    match signed_body(st, r, "/v1/instance/channel-auth") {
+        Ok(true) => {}
+        Ok(false) => {
+            return oauth_err(
+                403,
+                "unknown_device",
+                "This instance is not activated or registered.",
+            );
+        }
+        Err(e) => return e,
+    }
+    if !st.channel {
+        return oauth_err(
+            503,
+            "channel_unavailable",
+            "The instance channel is not configured on this server.",
+        );
+    }
+    let socket_id = f.get("socket_id").cloned().unwrap_or_default();
+    if !socket_id_ok(&socket_id) {
+        return oauth_err(
+            400,
+            "invalid_request",
+            "socket_id must be the id the socket gave.",
+        );
+    }
+    let channel = channel_name(&product, &f["device_id"]);
+    let auth = channel_signature(&socket_id, &channel);
+    reply(200, json!({"channel": channel, "auth": auth}))
+}
+
+/// `POST /v1/instance/relay-auth`, as meros.co: a relay's signed call
+/// with `socket_id` and `grants[]`, each grant checked on its own (its
+/// signature, that it names this relay, its expiry, revocation, and that
+/// the instance is known with that key). The fake has no accounts for
+/// relays, so it never answers `different_account`.
+fn relay_auth(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
+    let fields = r.form_fields();
+    let f: HashMap<String, String> = fields.iter().cloned().collect();
+    if !f
+        .get("product")
+        .is_some_and(|p| st.relay_products.contains(p))
+    {
+        return oauth_err(
+            403,
+            "not_a_relay",
+            "Only a relay product relays instance channels.",
+        );
+    }
+    match signed_body(st, r, "/v1/instance/relay-auth") {
+        Ok(true) => {}
+        Ok(false) => {
+            return oauth_err(
+                403,
+                "unknown_device",
+                "This instance is not activated or registered.",
+            );
+        }
+        Err(e) => return e,
+    }
+    let relay = f["device_id"].clone();
+    let socket_id = f.get("socket_id").cloned().unwrap_or_default();
+    if !socket_id_ok(&socket_id) {
+        return oauth_err(
+            400,
+            "invalid_request",
+            "socket_id must be the id the socket gave.",
+        );
+    }
+    let grants: Vec<String> = fields
+        .iter()
+        .filter(|(k, _)| k.starts_with("grants["))
+        .map(|(_, v)| v.clone())
+        .collect();
+    if grants.is_empty() || grants.len() > 200 {
+        return oauth_err(
+            400,
+            "invalid_request",
+            "grants must hold between 1 and 200 relay grants.",
+        );
+    }
+    let answers: Vec<Value> = grants
+        .iter()
+        .map(|g| match check_grant(st, g, &relay) {
+            Ok((grant_id, product, device_id)) => {
+                let channel = channel_name(&product, &device_id);
+                st.relay_grants.insert(
+                    grant_id.clone(),
+                    (product.clone(), device_id.clone(), relay.clone()),
+                );
+                json!({"grant_id": grant_id, "product": product, "device_id": device_id,
+                       "auth": channel_signature(&socket_id, &channel), "channel": channel})
+            }
+            Err((grant_id, code)) => {
+                let mut v =
+                    json!({"error": code, "error_description": format!("Refused: {code}.")});
+                if let Some(id) = grant_id {
+                    v["grant_id"] = json!(id);
+                }
+                v
+            }
+        })
+        .collect();
+    reply(200, json!({"grants": answers}))
+}
+
+type GrantRefusal = (Option<String>, &'static str);
+
+/// One relay grant: `(grant_id, product, device_id)`, or the refusal.
+fn check_grant(
+    st: &FakeState,
+    body: &str,
+    relay: &str,
+) -> Result<(String, String, String), GrantRefusal> {
+    let Some((signed, sig)) = body.rsplit_once("&sig=") else {
+        return Err((None, "invalid_grant"));
+    };
+    let f: HashMap<String, String> = url::form_urlencoded::parse(signed.as_bytes())
+        .into_owned()
+        .collect();
+    let field = |k: &str| f.get(k).cloned().unwrap_or_default();
+    let grant_id = field("grant_id");
+    let id_ok = |v: &str| {
+        (16..=64).contains(&v.len())
+            && v.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    };
+    let gid = id_ok(&grant_id).then(|| grant_id.clone());
+    let (product, device_id, pubkey) =
+        (field("product"), field("device_id"), field("device_pubkey"));
+    let ts: Option<i64> = field("ts").parse().ok();
+    let expires: Option<i64> = field("expires_at").parse().ok();
+    let (Some(ts), Some(expires)) = (ts, expires) else {
+        return Err((gid, "invalid_grant"));
+    };
+    if gid.is_none()
+        || device_id.is_empty()
+        || !id_ok(&field("nonce"))
+        || product.is_empty()
+        || st.relay_products.contains(&product)
+    {
+        return Err((gid, "invalid_grant"));
+    }
+    let hash: String = Sha256::digest(signed.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let verified = (|| {
+        let key: [u8; 32] = URL_SAFE_NO_PAD.decode(&pubkey).ok()?.try_into().ok()?;
+        let sig = Signature::from_slice(&URL_SAFE_NO_PAD.decode(sig).ok()?).ok()?;
+        VerifyingKey::from_bytes(&key)
+            .ok()?
+            .verify(
+                format!("POST|/v1/instance/relay-grant|{device_id}|{ts}|{hash}").as_bytes(),
+                &sig,
+            )
+            .ok()
+    })()
+    .is_some();
+    if !verified {
+        return Err((gid, "bad_signature"));
+    }
+    let now = unix_now();
+    if ts > now + 600 || expires > ts + 30 * 86_400 {
+        return Err((gid, "invalid_grant"));
+    }
+    if expires <= now {
+        return Err((gid, "grant_expired"));
+    }
+    if field("relay_device_id") != relay {
+        return Err((gid, "wrong_relay"));
+    }
+    let known = st.devices.get(&device_id).cloned().or_else(|| {
+        st.registered_devices
+            .get(&device_id)
+            .map(|(k, _)| k.clone())
+    });
+    let Some(known) = known else {
+        return Err((gid, "unknown_device"));
+    };
+    if known != pubkey {
+        return Err((gid, "bad_signature"));
+    }
+    if st
+        .relay_grants
+        .get(&grant_id)
+        .is_some_and(|(p, d, _)| *p != product || *d != device_id)
+    {
+        return Err((gid, "invalid_grant"));
+    }
+    if st.revoked_grants.contains(&grant_id) {
+        return Err((gid, "grant_revoked"));
+    }
+    Ok((grant_id, product, device_id))
+}
+
+/// `POST /v1/instance/relay-grant/revoke`, as meros.co: the instance's
+/// signed call; the grant is refused from then on and the channel is sent
+/// `relay.revoked`.
+fn revoke_relay_grant(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
+    let f: HashMap<String, String> = r.form_fields().into_iter().collect();
+    let product = f.get("product").cloned().unwrap_or_default();
+    match signed_body(st, r, "/v1/instance/relay-grant/revoke") {
+        Ok(true) => {}
+        Ok(false) => {
+            return oauth_err(
+                403,
+                "unknown_device",
+                "This instance is not activated or registered.",
+            );
+        }
+        Err(e) => return e,
+    }
+    let device_id = f["device_id"].clone();
+    let grant_id = f.get("grant_id").cloned().unwrap_or_default();
+    if !(16..=64).contains(&grant_id.len())
+        || !grant_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return oauth_err(
+            400,
+            "invalid_request",
+            "grant_id must be the grant's 16 to 64 URL-safe characters.",
+        );
+    }
+    let relay = match st.relay_grants.get(&grant_id) {
+        Some((p, d, _)) if *p != product || *d != device_id => {
+            return oauth_err(
+                403,
+                "invalid_request",
+                "That grant belongs to another instance.",
+            );
+        }
+        Some((_, _, relay)) => Some(relay.clone()),
+        None => None,
+    };
+    st.revoked_grants.insert(grant_id.clone());
+    send_message(
+        st,
+        &product,
+        &device_id,
+        "relay.revoked",
+        json!({"grant_id": grant_id, "relay_device_id": relay}),
+    );
+    reply(200, json!({"revoked": true}))
+}
+
+/// Seals a message in the `instance_message` envelope with the Server key
+/// and sends it to the instance's channel. Lost, like on meros.co, when no
+/// socket is subscribed; true when one is.
+fn send_message(
+    st: &mut FakeState,
+    product: &str,
+    device_id: &str,
+    kind: &str,
+    body: Value,
+) -> bool {
+    use ed25519_dalek::Signer;
+    let channel = channel_name(product, device_id);
+    if !st.channel_subscribed.contains(&channel) {
+        return false;
+    }
+    let n = st.next();
+    let payload = json!({
+        "v": 1, "typ": "instance_message", "kid": SERVER_KID, "id": format!("01FAKE{n:020}"),
+        "type": kind, "product": product, "device_id": device_id, "iat": unix_now(), "body": body,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let sig = ed25519_dalek::SigningKey::from_bytes(&SERVER_SEED).sign(&bytes);
+    let token = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(&bytes),
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    );
+    let data = json!({"message": token}).to_string();
+    st.channel_outbox.push((channel, kind.to_string(), data));
+    true
+}
+
+impl FakeState {
+    /// Sends `kind` with `body` to the instance's channel, sealed; false
+    /// when no socket is subscribed to it (the message is lost).
+    pub fn send_instance_message(
+        &mut self,
+        product: &str,
+        device_id: &str,
+        kind: &str,
+        body: Value,
+    ) -> bool {
+        send_message(self, product, device_id, kind, body)
+    }
+
+    /// Sends the instance its current members statement as `kind`
+    /// (`members.updated` or `statement.renewed`), as meros.co does when the
+    /// team or the roles change. False when the instance is unknown or no
+    /// socket is subscribed.
+    pub fn send_members(&mut self, product: &str, device_id: &str, kind: &str) -> bool {
+        let pubkey = self.devices.get(device_id).cloned().or_else(|| {
+            self.registered_devices
+                .get(device_id)
+                .map(|(k, _)| k.clone())
+        });
+        let Some(pubkey) = pubkey else { return false };
+        let a = members_answer(self, product, device_id, &pubkey);
+        let body = json!({"version": a["version"], "expires_at": a["expires_at"], "statement": a["statement"]});
+        send_message(self, product, device_id, kind, body)
+    }
+
+    /// Closes every open channel socket, as a dropped connection does.
+    pub fn drop_channel_sockets(&mut self) {
+        self.channel_epoch += 1;
+        self.channel_subscribed.clear();
+    }
+}
+
+impl FakeMeros {
+    /// See [`FakeState::send_instance_message`].
+    pub fn push_instance_message(
+        &self,
+        product: &str,
+        device_id: &str,
+        kind: &str,
+        body: Value,
+    ) -> bool {
+        self.state()
+            .send_instance_message(product, device_id, kind, body)
+    }
+
+    /// See [`FakeState::send_members`].
+    pub fn push_members(&self, product: &str, device_id: &str, kind: &str) -> bool {
+        self.state().send_members(product, device_id, kind)
+    }
+
+    /// See [`FakeState::drop_channel_sockets`].
+    pub fn drop_channel_sockets(&self) {
+        self.state().drop_channel_sockets()
+    }
+
+    /// Whether a socket is subscribed to the instance's channel now.
+    pub fn channel_subscribed(&self, product: &str, device_id: &str) -> bool {
+        self.state()
+            .channel_subscribed
+            .contains(&channel_name(product, device_id))
+    }
+
+    /// The fake's channel sockets, in memory, for
+    /// [`InstanceChannel`](crate::channel::InstanceChannel).
+    #[cfg(feature = "channel")]
+    pub fn connector(self: &Arc<Self>) -> Arc<dyn crate::channel::Connector> {
+        let fake = self.clone();
+        fake_connector(Arc::new(move |f: &mut dyn FnMut(&mut FakeState)| {
+            f(&mut fake.state())
+        }))
+    }
+}
+
+/// Runs a function on the fake's state, wherever that is kept.
+pub type FakeStateAccess = Arc<dyn Fn(&mut dyn FnMut(&mut FakeState)) + Send + Sync>;
+
+/// Channel sockets on a fake whose state `access` reaches (the helper's
+/// fake mode keeps it in a file).
+#[cfg(feature = "channel")]
+pub fn fake_connector(access: FakeStateAccess) -> Arc<dyn crate::channel::Connector> {
+    Arc::new(FakeConnector { access })
+}
+
+#[cfg(feature = "channel")]
+struct FakeConnector {
+    access: FakeStateAccess,
+}
+
+#[cfg(feature = "channel")]
+struct FakeSocket {
+    access: FakeStateAccess,
+    socket_id: String,
+    epoch: u64,
+    subscribed: Option<String>,
+    queue: std::collections::VecDeque<String>,
+}
+
+#[cfg(feature = "channel")]
+impl crate::channel::Connector for FakeConnector {
+    fn connect<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn crate::channel::Socket>, Error>> {
+        Box::pin(async move {
+            if url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                != Some(CHANNEL_HOST.to_string())
+            {
+                return Err(Error::network(format!("The fake has no socket at {url}")));
+            }
+            let (mut up, mut n, mut epoch) = (true, 0, 0);
+            (self.access)(&mut |st| {
+                up = st.channel;
+                n = st.next();
+                epoch = st.channel_epoch;
+            });
+            if !up {
+                return Err(Error::network("The fake's channel is off"));
+            }
+            let socket_id = format!("{n}.{}", n * 7 + 1);
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(
+                json!({"event": "pusher:connection_established",
+                       "data": json!({"socket_id": socket_id, "activity_timeout": 30}).to_string()})
+                .to_string(),
+            );
+            Ok(Box::new(FakeSocket {
+                access: self.access.clone(),
+                socket_id,
+                epoch,
+                subscribed: None,
+                queue,
+            }) as Box<dyn crate::channel::Socket>)
+        })
+    }
+}
+
+#[cfg(feature = "channel")]
+impl crate::channel::Socket for FakeSocket {
+    fn send(&mut self, text: String) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            match v["event"].as_str() {
+                Some("pusher:ping") => self
+                    .queue
+                    .push_back(json!({"event": "pusher:pong", "data": "{}"}).to_string()),
+                Some("pusher:subscribe") => {
+                    let channel = v["data"]["channel"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let ok = v["data"]["auth"].as_str()
+                        == Some(channel_signature(&self.socket_id, &channel).as_str());
+                    if ok {
+                        let mut live = true;
+                        (self.access)(&mut |st| {
+                            live = st.channel_epoch == self.epoch;
+                            if live {
+                                st.channel_subscribed.insert(channel.clone());
+                            }
+                        });
+                        if live {
+                            self.subscribed = Some(channel.clone());
+                        }
+                        self.queue.push_back(
+                            json!({"event": "pusher_internal:subscription_succeeded",
+                                   "channel": channel, "data": "{}"})
+                            .to_string(),
+                        );
+                    } else {
+                        self.queue.push_back(
+                            json!({"event": "pusher:subscription_error", "channel": channel,
+                                   "data": json!({"type": "AuthError", "error": "Invalid signature", "status": 401}).to_string()})
+                            .to_string(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
+    fn recv(&mut self) -> BoxFuture<'_, Result<Option<String>, Error>> {
+        Box::pin(async move {
+            loop {
+                let mut closed = false;
+                (self.access)(&mut |st| {
+                    if st.channel_epoch != self.epoch {
+                        closed = true;
+                        return;
+                    }
+                    if let Some(ch) = &self.subscribed {
+                        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut st.channel_outbox)
+                            .into_iter()
+                            .partition(|(c, _, _)| c == ch);
+                        st.channel_outbox = rest;
+                        for (c, event, data) in mine {
+                            self.queue.push_back(
+                                json!({"event": event, "channel": c, "data": data}).to_string(),
+                            );
+                        }
+                    }
+                });
+                if closed {
+                    return Ok(None);
+                }
+                if let Some(frame) = self.queue.pop_front() {
+                    return Ok(Some(frame));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+    }
 }

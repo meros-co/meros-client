@@ -23,12 +23,15 @@ events-runtime = ["tokio/rt", "tokio/time"]
 entitlement = ["dep:meros-entitlement"]
 # FakeMeros: the services in memory, for app tests with no network.
 fake = []
+# The instance channel: meros.co's pushed messages over a Pusher protocol 7
+# WebSocket, with reconnects and the members catch-up.
+channel = ["tokio/rt", "tokio/time", "tokio/net", "tokio/macros", "dep:tokio-tungstenite", "dep:futures-util", "dep:rustls", "dep:webpki-roots"]
 # The `meros-client` command-line helper: JSON in, JSON out, for apps not
 # written in Rust.
 # The sealing key in the OS keychain (Windows Credential Manager, the macOS
 # Keychain, the Secret Service on Linux) for the helper's `key_source`.
 keychain = ["dep:keyring"]
-cli = ["reqwest", "tokio/rt", "tokio/time", "dep:chacha20poly1305", "fake", "loopback", "keychain"]
+cli = ["reqwest", "tokio/rt", "tokio/time", "dep:chacha20poly1305", "fake", "loopback", "keychain", "channel"]
 
 [dependencies]
 base64 = "0.22"
@@ -42,9 +45,17 @@ reqwest = { version = "0.12", optional = true, default-features = false, feature
 ed25519-dalek = "2"
 chacha20poly1305 = { version = "0.10", optional = true }
 keyring = { version = "4", optional = true }
+tokio-tungstenite = { version = "0.30", optional = true, default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", optional = true, default-features = false, features = ["sink", "std"] }
+# ring, as reqwest uses: one crypto provider, and no C build toolchain for
+# the musl and Windows ARM builds.
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "1", optional = true }
 meros-entitlement = { git = "https://github.com/meros-co/entitlements.git", branch = "main", optional = true }
 
 [dev-dependencies]
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 ed25519-dalek = "2"
 keyring = "4"
 tempfile = "3"
@@ -70,6 +81,10 @@ required-features = ["fake"]
 [[test]]
 name = "instance"
 required-features = ["fake"]
+
+[[test]]
+name = "channel"
+required-features = ["fake", "channel"]
 
 [[test]]
 name = "keychain"

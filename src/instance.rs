@@ -233,3 +233,325 @@ impl InstanceClient {
         })
     }
 }
+
+// ───────────────────────────── The instance channel ─────────────────────────────
+
+/// Where an instance's channel is: the discovery document's
+/// `meros_instance_channel`. Absent while meros.co has no channel
+/// configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    /// The Pusher protocol 7 WebSocket URL.
+    pub url: String,
+    /// `POST /v1/instance/channel-auth`.
+    pub auth_endpoint: String,
+    /// `POST /v1/instance/relay-auth`, for the relay.
+    pub relay_auth_endpoint: String,
+    /// `POST /v1/instance/relay-grant/revoke`.
+    pub relay_grant_revoke_endpoint: String,
+    /// Seconds of quiet before the client pings.
+    #[serde(default = "default_activity_timeout")]
+    pub activity_timeout: u64,
+}
+
+fn default_activity_timeout() -> u64 {
+    30
+}
+
+/// A private channel's Pusher authorization for one socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelAuth {
+    /// The channel to subscribe to, exactly as returned
+    /// (`private-instance.{product}.{40 hex}`).
+    pub channel: String,
+    /// `{key}:{hex hmac}`.
+    pub auth: String,
+}
+
+/// The longest a relay grant may last.
+pub const RELAY_GRANT_MAX_LIFETIME: i64 = 30 * 86_400;
+/// A relay grant is renewed when it has this long left.
+pub const RELAY_GRANT_RENEW_BEFORE: i64 = 7 * 86_400;
+/// The path a relay grant is signed over. It is never POSTed there: the
+/// instance hands the grant to its relay, which presents it at
+/// `/v1/instance/relay-auth`.
+pub const RELAY_GRANT_PATH: &str = "/v1/instance/relay-grant";
+
+/// A relay grant: the instance's own signed form body letting one relay
+/// (by its device id) join the instance's channel for it.
+/// Passed to the relay unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayGrant {
+    pub grant_id: String,
+    pub relay_device_id: String,
+    /// When it was signed (its `ts`), unix seconds.
+    pub issued_at: i64,
+    pub expires_at: i64,
+    /// The signed form body, `sig` last.
+    pub body: String,
+}
+
+impl RelayGrant {
+    /// When it should be renewed: [`RELAY_GRANT_RENEW_BEFORE`] before it
+    /// expires.
+    pub fn renew_at(&self) -> i64 {
+        self.expires_at - RELAY_GRANT_RENEW_BEFORE
+    }
+
+    /// Whether it is due for renewal at `now`.
+    pub fn due(&self, now: i64) -> bool {
+        now >= self.renew_at()
+    }
+}
+
+/// A verified `instance_message` envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstanceMessage {
+    pub v: u32,
+    pub typ: String,
+    pub kid: String,
+    /// A ULID, unique per message.
+    pub id: String,
+    /// The message type, which is also the Pusher event name.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub product: String,
+    pub device_id: String,
+    pub iat: i64,
+    #[serde(default)]
+    pub body: serde_json::Value,
+}
+
+/// The message types this client acts on.
+pub mod message_type {
+    pub const MEMBERS_UPDATED: &str = "members.updated";
+    pub const STATEMENT_RENEWED: &str = "statement.renewed";
+    pub const RELAY_REVOKED: &str = "relay.revoked";
+}
+
+/// A message from the instance channel, verified and decoded.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChannelMessage {
+    /// The members or roles changed: a new statement.
+    MembersUpdated(MembersAnswer),
+    /// The same members, with a statement good for another seven days.
+    StatementRenewed(MembersAnswer),
+    /// A relay grant was revoked (by this instance); the relay leaves the
+    /// channel.
+    RelayRevoked {
+        grant_id: String,
+        relay_device_id: Option<String>,
+    },
+    /// A type this client doesn't know, to be ignored.
+    Other(InstanceMessage),
+}
+
+/// Verifies an `instance_message` token, `base64url(payload).base64url(sig)`:
+/// the product key's Ed25519 signature over the exact payload bytes, `v` and
+/// `typ`, and that it was sent to this product and instance. The same check
+/// whether the message came direct or through a relay.
+pub fn verify_message(
+    keys: &[(&str, &str)],
+    token: &str,
+    product: &str,
+    device_id: &str,
+) -> Result<InstanceMessage, String> {
+    let (payload_b64, sig_b64) = token.trim().split_once('.').ok_or("malformed message")?;
+    let payload = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| "payload not base64url")?;
+    let sig = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "signature not base64url")?;
+    let sig = Signature::from_slice(&sig).map_err(|_| "signature must be 64 bytes")?;
+    let m: InstanceMessage =
+        serde_json::from_slice(&payload).map_err(|e| format!("invalid payload: {e}"))?;
+    let key = keys
+        .iter()
+        .find(|(kid, _)| *kid == m.kid)
+        .map(|(_, k)| *k)
+        .ok_or_else(|| format!("unknown signing key: {}", m.kid))?;
+    let key: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(key)
+        .ok()
+        .and_then(|k| k.try_into().ok())
+        .ok_or("product key must be 32 bytes of base64url")?;
+    VerifyingKey::from_bytes(&key)
+        .map_err(|_| "product key is not a valid Ed25519 point")?
+        .verify_strict(&payload, &sig)
+        .map_err(|_| "signature verification failed")?;
+    if m.v != 1 || m.typ != "instance_message" {
+        return Err("not an instance message".into());
+    }
+    if m.product != product || m.device_id != device_id {
+        return Err("message is for another product or instance".into());
+    }
+    Ok(m)
+}
+
+impl InstanceClient {
+    fn key_table(&self) -> Vec<(&str, &str)> {
+        self.keys
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+
+    fn endpoint(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url.trim_end_matches('/'))
+    }
+
+    /// A signed instance call: `product`, a nonce and `fields`, refusals as
+    /// errors.
+    async fn call(&self, url: &str, fields: &[(&str, &str)]) -> Result<serde_json::Value, Error> {
+        let nonce = crate::device::nonce();
+        let mut all = vec![
+            ("product", self.product.as_str()),
+            ("nonce", nonce.as_str()),
+        ];
+        all.extend_from_slice(fields);
+        let request = crate::device::signed_form(self.device.as_ref(), url, &all, unix_now())?
+            .header("Accept", "application/json");
+        let r = self.transport.send(request).await?;
+        if !r.ok() {
+            return Err(Error::from_response(&r));
+        }
+        Ok(r.value())
+    }
+
+    /// The channel's discovery entry, or None while meros.co has no channel.
+    pub async fn discover_channel(&self) -> Result<Option<ChannelInfo>, Error> {
+        let request =
+            crate::HttpRequest::new("GET", self.endpoint("/.well-known/openid-configuration"))
+                .header("Accept", "application/json");
+        let r = self.transport.send(request).await?;
+        if !r.ok() {
+            return Err(Error::from_response(&r));
+        }
+        match r.value().get("meros_instance_channel") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| {
+                Error::new(
+                    Some(r.status),
+                    "bad_response",
+                    format!("meros_instance_channel: {e}"),
+                )
+            }),
+        }
+    }
+
+    /// `POST /v1/instance/channel-auth`: the private channel to join and its
+    /// authorization for `socket_id` (from `pusher:connection_established`).
+    /// Refusals: `unknown_device`, `bad_signature`, `invalid_request`,
+    /// `rate_limited`, `channel_unavailable` (503).
+    pub async fn channel_auth(
+        &self,
+        info: &ChannelInfo,
+        socket_id: &str,
+    ) -> Result<ChannelAuth, Error> {
+        let v = self
+            .call(&info.auth_endpoint, &[("socket_id", socket_id)])
+            .await?;
+        serde_json::from_value(v).map_err(|e| {
+            Error::new(
+                None,
+                "bad_response",
+                format!("The channel authorization: {e}."),
+            )
+        })
+    }
+
+    /// Makes a relay grant for the relay with device id `relay_device_id`
+    /// (the `id` in its mDNS TXT record), lasting `lifetime` seconds (at most 30
+    /// days). Signed here; nothing is sent.
+    pub fn relay_grant(&self, relay_device_id: &str, lifetime: i64) -> Result<RelayGrant, Error> {
+        if relay_device_id.is_empty() {
+            return Err(Error::new(
+                None,
+                "bad_input",
+                "A relay grant names its relay.",
+            ));
+        }
+        let now = unix_now();
+        let expires_at = now + lifetime.clamp(60, RELAY_GRANT_MAX_LIFETIME);
+        let grant_id = crate::device::nonce();
+        let nonce = crate::device::nonce();
+        let expires = expires_at.to_string();
+        let request = crate::device::signed_form(
+            self.device.as_ref(),
+            &self.endpoint(RELAY_GRANT_PATH),
+            &[
+                ("product", self.product.as_str()),
+                ("relay_device_id", relay_device_id),
+                ("grant_id", grant_id.as_str()),
+                ("expires_at", expires.as_str()),
+                ("nonce", nonce.as_str()),
+            ],
+            now,
+        )?;
+        Ok(RelayGrant {
+            grant_id,
+            relay_device_id: relay_device_id.to_string(),
+            issued_at: now,
+            expires_at,
+            body: String::from_utf8(request.body).unwrap_or_default(),
+        })
+    }
+
+    /// `POST /v1/instance/relay-grant/revoke`: meros.co refuses the grant
+    /// from then on and tells the channel `relay.revoked`, so the relay
+    /// leaves. `invalid_request` (403) when the grant is another instance's.
+    pub async fn revoke_relay_grant(&self, grant_id: &str) -> Result<(), Error> {
+        let v = self
+            .call(
+                &self.endpoint("/v1/instance/relay-grant/revoke"),
+                &[("grant_id", grant_id)],
+            )
+            .await?;
+        if v["revoked"].as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                None,
+                "bad_response",
+                "The revocation wasn't confirmed.",
+            ))
+        }
+    }
+
+    /// Verifies a message from the channel (the `message` of its event
+    /// data), however it arrived, and decodes the types this client knows.
+    /// A statement it carries is verified as [`members`](Self::members)
+    /// verifies one. Anything that doesn't verify is `verify_failed`.
+    pub fn accept_message(&self, token: &str) -> Result<ChannelMessage, Error> {
+        let failed = |e: String| Error::new(None, "verify_failed", format!("The message: {e}."));
+        let id = self.device.identity().ok_or_else(Error::no_identity)?;
+        let keys = self.key_table();
+        let m = verify_message(&keys, token, &self.product, &id.id).map_err(failed)?;
+        let statement = || -> Result<MembersAnswer, Error> {
+            let statement = m.body["statement"]
+                .as_str()
+                .ok_or_else(|| failed("no statement".into()))?
+                .to_string();
+            let members = verify_members(&keys, &statement, &self.product, &id.id, &id.pubkey)
+                .map_err(|e| failed(format!("its statement: {e}")))?;
+            Ok(MembersAnswer {
+                statement,
+                members,
+                unchanged: false,
+            })
+        };
+        Ok(match m.kind.as_str() {
+            message_type::MEMBERS_UPDATED => ChannelMessage::MembersUpdated(statement()?),
+            message_type::STATEMENT_RENEWED => ChannelMessage::StatementRenewed(statement()?),
+            message_type::RELAY_REVOKED => ChannelMessage::RelayRevoked {
+                grant_id: m.body["grant_id"]
+                    .as_str()
+                    .ok_or_else(|| failed("no grant_id".into()))?
+                    .to_string(),
+                relay_device_id: m.body["relay_device_id"].as_str().map(str::to_string),
+            },
+            _ => ChannelMessage::Other(m),
+        })
+    }
+}
