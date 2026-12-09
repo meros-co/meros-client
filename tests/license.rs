@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine;
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::*;
 use meros_client::fake::FakeMeros;
 use meros_client::testing::TestDevice;
@@ -292,7 +292,9 @@ async fn builds_signed_manage_claim_and_offline_blobs() {
     );
 
     let blob = client.offline_request_blob("KEY-9", None).unwrap();
-    let body: Value = serde_json::from_slice(&URL_SAFE.decode(blob).unwrap()).unwrap();
+    // Canonical unpadded base64url: the service refuses anything else.
+    assert!(blob.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "{blob}");
+    let body: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(blob).unwrap()).unwrap();
     assert_eq!(body["license_key"], "KEY-9");
     assert_eq!(
         body["sig"],

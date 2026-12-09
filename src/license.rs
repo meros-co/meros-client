@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use base64::Engine;
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -338,14 +338,15 @@ impl LicenseClient {
     }
 
     /// Offline activation: the `request_blob` the user pastes into the
-    /// browser activation page.
+    /// browser activation page, unpadded base64url JSON as the service
+    /// requires (it refuses a padded blob as not base64url).
     pub fn offline_request_blob(
         &self,
         license_key: &str,
         device_name: Option<&str>,
     ) -> Result<String, Error> {
         let body = self.activate_body(license_key, device_name)?;
-        Ok(URL_SAFE.encode(serde_json::to_vec(&body).unwrap_or_default()))
+        Ok(unpadded(&body))
     }
 
     /// Imports the `token_blob` from the offline activation page, or a claim
