@@ -14,7 +14,7 @@ use meros_client::{
     DeviceSigner, EntitlementDevice, LicenseClient, LicenseConfig, LicenseDevice, MerosCloud,
     StaticToken,
 };
-use meros_entitlement::Store;
+use meros_entitlement::{Store, StoreEntry, Stores};
 use serde_json::Value;
 
 fn store(dir: &tempfile::TempDir) -> Arc<Store<Value>> {
@@ -92,5 +92,37 @@ async fn it_signs_the_registration_form() {
         fields
             .iter()
             .any(|(k, v)| k == "device_id" && *v == device.identity().unwrap().id)
+    );
+}
+
+/// An app with a Store per environment: nothing before one is chosen, then
+/// that one's identity, under whatever the platform calls the device by then.
+#[test]
+fn it_follows_the_store_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: &'static Store<Value> = Box::leak(Box::new(Store::new(&[], || Value::Null)));
+    let entries = Box::leak(Box::new([StoreEntry {
+        name: "staging",
+        folder: None,
+        store,
+    }]));
+    let stores: &'static Stores<Value> = Box::leak(Box::new(Stores::new(entries)));
+    let device = EntitlementDevice::active(stores, "Device", None);
+    assert!(device.identity().is_none() && device.sign("GET", "/", 1).is_none());
+    assert!(!device.has_entitlement());
+    assert_eq!(
+        device.apply_token("t"),
+        Err("entitlement storage not initialized".to_string())
+    );
+    device.clear_token();
+    stores.init(dir.path().to_str().unwrap(), "staging");
+    assert_eq!(
+        device.identity().unwrap().id,
+        store.device_identity().unwrap().0
+    );
+    device.describe("SM-1", Some("Desk".into()));
+    assert_eq!(
+        (device.model(), device.name()),
+        ("SM-1".into(), Some("Desk".into()))
     );
 }

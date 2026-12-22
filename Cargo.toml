@@ -86,6 +86,10 @@ name = "entitlement_device"
 required-features = ["entitlement", "fake"]
 
 [[test]]
+name = "services"
+required-features = ["fake"]
+
+[[test]]
 name = "signed_requests"
 required-features = ["fake"]
 

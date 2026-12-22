@@ -19,6 +19,8 @@
 //!   channel.
 //! - [`SupportApi`], [`SupportInbox`] and [`ReplyTracker`]: support tickets
 //!   and push-token registration.
+//! - [`Services`]: the license, sign-in, cloud and support clients of an
+//!   app, set up together, and [`ServiceSlot`], where its bridge keeps them.
 //! - [`Emitter`]: the Meros Event Envelope v1, logged locally and delivered
 //!   in batches.
 //! - [`fake::FakeMeros`] (feature `fake`): the services in memory, for app
@@ -42,6 +44,7 @@ pub mod instance;
 pub mod license;
 mod requests;
 pub mod server;
+pub mod services;
 mod signed;
 pub mod support;
 
@@ -93,6 +96,7 @@ pub use requests::RetryRule;
 pub use server::{
     ServerConfig, ServerDevice, ServerLicence, ServerLicenseClient, ServerRenewal, verify_licence,
 };
+pub use services::{Hooks, ServiceConfig, ServiceSlot, Services};
 pub use support::{
     AccountSupportApi, MemoryTicketSeenStore, ReplyTracker, SupportApi, SupportInbox,
     SupportMessage, SupportThread, SupportTicket, TicketSeenStore, TicketStatus,

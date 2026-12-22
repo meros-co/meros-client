@@ -122,8 +122,16 @@ pub trait LicenseDevice: DeviceSigner {
 #[cfg(any(feature = "entitlement", feature = "cli"))]
 pub struct EntitlementDevice<F: 'static> {
     store: Held<F>,
-    model: String,
-    name: Option<String>,
+    described: std::sync::Mutex<(String, Option<String>)>,
+}
+
+/// The Store a device is over.
+#[cfg(any(feature = "entitlement", feature = "cli"))]
+enum Held<F: 'static> {
+    Static(&'static meros_entitlement::Store<F>),
+    Shared(std::sync::Arc<meros_entitlement::Store<F>>),
+    /// Whichever of the app's Stores is in use.
+    Active(&'static meros_entitlement::Stores<F>),
 }
 
 #[cfg(any(feature = "entitlement", feature = "cli"))]
@@ -137,11 +145,7 @@ where
         model: impl Into<String>,
         name: Option<String>,
     ) -> Self {
-        EntitlementDevice {
-            store: Held::Static(store),
-            model: model.into(),
-            name,
-        }
+        Self::over(Held::Static(store), model.into(), name)
     }
 
     /// Like [`new`](Self::new), for a Store made at run time.
@@ -150,28 +154,37 @@ where
         model: impl Into<String>,
         name: Option<String>,
     ) -> Self {
+        Self::over(Held::Shared(store), model.into(), name)
+    }
+
+    /// Like [`new`](Self::new), over the Store in use of an app with one per
+    /// environment. Until one is chosen the device has no identity.
+    pub fn active(
+        stores: &'static meros_entitlement::Stores<F>,
+        model: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
+        Self::over(Held::Active(stores), model.into(), name)
+    }
+
+    fn over(store: Held<F>, model: String, name: Option<String>) -> Self {
         EntitlementDevice {
-            store: Held::Shared(store),
-            model: model.into(),
-            name,
+            store,
+            described: std::sync::Mutex::new((model, name)),
         }
     }
-}
 
-/// A Store that lives as long as the app, or as long as its holders.
-#[cfg(any(feature = "entitlement", feature = "cli"))]
-enum Held<F: 'static> {
-    Static(&'static meros_entitlement::Store<F>),
-    Shared(std::sync::Arc<meros_entitlement::Store<F>>),
-}
+    /// Replaces the model and name, for platforms that give them after the
+    /// device is in use.
+    pub fn describe(&self, model: impl Into<String>, name: Option<String>) {
+        *self.described.lock().unwrap() = (model.into(), name);
+    }
 
-#[cfg(any(feature = "entitlement", feature = "cli"))]
-impl<F> std::ops::Deref for Held<F> {
-    type Target = meros_entitlement::Store<F>;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Held::Static(s) => s,
-            Held::Shared(s) => s,
+    fn store(&self) -> Option<&meros_entitlement::Store<F>> {
+        match &self.store {
+            Held::Static(s) => Some(s),
+            Held::Shared(s) => Some(s),
+            Held::Active(s) => s.active(),
         }
     }
 }
@@ -182,21 +195,21 @@ where
     F: serde::de::DeserializeOwned + Clone + 'static,
 {
     fn identity(&self) -> Option<DeviceIdentity> {
-        let (id, _) = self.store.device_identity()?;
+        let (id, seed) = self.store()?.device_identity()?;
         Some(DeviceIdentity {
             id,
-            pubkey: self.store.device_pubkey()?,
+            pubkey: meros_entitlement::public_key(&seed),
         })
     }
 
     fn sign(&self, method: &str, path: &str, ts: i64) -> Option<String> {
-        self.store
+        self.store()?
             .sign_request(method, path, ts)
             .map(|(_, sig)| sig)
     }
 
     fn sign_message(&self, message: &str) -> Option<String> {
-        self.store.sign_message(message).map(|(_, sig)| sig)
+        self.store()?.sign_message(message).map(|(_, sig)| sig)
     }
 }
 
@@ -206,23 +219,27 @@ where
     F: serde::de::DeserializeOwned + Clone + 'static,
 {
     fn apply_token(&self, token: &str) -> Result<(), String> {
-        self.store.apply_token(token)
+        self.store()
+            .ok_or("entitlement storage not initialized")?
+            .apply_token(token)
     }
 
     fn clear_token(&self) {
-        self.store.clear_token();
+        if let Some(s) = self.store() {
+            s.clear_token();
+        }
     }
 
     fn has_entitlement(&self) -> bool {
-        self.store.status().active()
+        self.store().is_some_and(|s| s.status().active())
     }
 
     fn model(&self) -> String {
-        self.model.clone()
+        self.described.lock().unwrap().0.clone()
     }
 
     fn name(&self) -> Option<String> {
-        self.name.clone()
+        self.described.lock().unwrap().1.clone()
     }
 }
 
