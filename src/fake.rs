@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use meros_entitlement::testing::mint;
+use meros_entitlement::{public_key, sign_message};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -33,11 +35,7 @@ const SERVER_SEED: [u8; 32] = [9; 32];
 
 /// The fake's Server statement key table, for [`crate::verify_licence`].
 pub fn server_keys() -> Vec<(&'static str, String)> {
-    let key = ed25519_dalek::SigningKey::from_bytes(&SERVER_SEED);
-    vec![(
-        SERVER_KID,
-        URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
-    )]
+    vec![(SERVER_KID, public_key(&SERVER_SEED))]
 }
 
 /// The `kid` the fake signs entitlement tokens with when
@@ -47,11 +45,7 @@ const ENTITLEMENT_SEED: [u8; 32] = [7; 32];
 
 /// The fake's entitlement token key table.
 pub fn entitlement_keys() -> Vec<(&'static str, String)> {
-    let key = ed25519_dalek::SigningKey::from_bytes(&ENTITLEMENT_SEED);
-    vec![(
-        ENTITLEMENT_KID,
-        URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
-    )]
+    vec![(ENTITLEMENT_KID, public_key(&ENTITLEMENT_SEED))]
 }
 
 /// How long the fake's signed entitlement tokens last.
@@ -451,7 +445,6 @@ impl FakeState {
         if !self.signed_tokens {
             return format!("ent-{device_id}-{n}");
         }
-        use ed25519_dalek::Signer;
         let seat = self
             .seats
             .iter()
@@ -477,13 +470,7 @@ impl FakeState {
             "exp": self.clock + ENTITLEMENT_LIFETIME,
             "features": features,
         });
-        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let sig = ed25519_dalek::SigningKey::from_bytes(&ENTITLEMENT_SEED).sign(&bytes);
-        format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(&bytes),
-            URL_SAFE_NO_PAD.encode(sig.to_bytes())
-        )
+        mint(&ENTITLEMENT_SEED, &payload.to_string())
     }
 
     /// An id_token for the browser user. id_tokens carry real time, so
@@ -1178,7 +1165,6 @@ fn instance_members(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
 /// Server key for seven days: what `/v1/instance/members` answers and
 /// `members.updated` carries.
 fn members_answer(st: &FakeState, product: &str, device_id: &str, pubkey: &str) -> Value {
-    use ed25519_dalek::Signer;
     let account = st.team.clone().unwrap_or_else(|| PERSONAL.to_string());
     let (account_name, _) = account_label(st, &account);
     let enabled = st.members_enabled && st.team.is_some();
@@ -1211,13 +1197,7 @@ fn members_answer(st: &FakeState, product: &str, device_id: &str, pubkey: &str) 
         "default_role": "operator", "admin_role": "admin", "members": members,
         "version": version, "iat": now, "exp": expires,
     });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let sig = ed25519_dalek::SigningKey::from_bytes(&SERVER_SEED).sign(&bytes);
-    let statement = format!(
-        "{}.{}",
-        URL_SAFE_NO_PAD.encode(&bytes),
-        URL_SAFE_NO_PAD.encode(sig.to_bytes())
-    );
+    let statement = mint(&SERVER_SEED, &payload.to_string());
     json!({"enabled": enabled, "reason": reason, "account_id": account,
            "account_name": account_name, "roles": st.member_roles,
            "default_role": "operator", "admin_role": "admin", "members": members,
@@ -1367,7 +1347,6 @@ fn feed(
     query: &HashMap<String, String>,
     signed_in: bool,
 ) -> HttpResponse {
-    use ed25519_dalek::Signer;
     let Some((entitled, versions)) = st.packs.get(&format!("{product}/{pack}")) else {
         return err(404, "unknown_pack");
     };
@@ -1413,13 +1392,13 @@ fn feed(
         URL_SAFE_NO_PAD.encode(header.to_string()),
         URL_SAFE_NO_PAD.encode(payload.to_string())
     );
-    let sig = ed25519_dalek::SigningKey::from_bytes(&ENTITLEMENT_SEED).sign(signed.as_bytes());
+    let sig = sign_message(&ENTITLEMENT_SEED, &signed);
     let mut response = reply(
         200,
         json!({
             "product": product, "pack": pack, "version": version, "kid": ENTITLEMENT_KID,
             "issued_at": st.time(), "payload": payload,
-            "signature": URL_SAFE_NO_PAD.encode(sig.to_bytes()), "signed": signed,
+            "signature": sig, "signed": signed,
         }),
     );
     response.headers.push(("etag".into(), etag));
@@ -1623,7 +1602,6 @@ fn server_activate(st: &mut FakeState, device: &Value, account: &str) -> HttpRes
 
 /// `{token, entitlement_token, licence}` for an instance holding a seat.
 fn server_reply(st: &mut FakeState, device_id: &str) -> HttpResponse {
-    use ed25519_dalek::Signer;
     let token = st.mint_token(device_id);
     let seat = st
         .seats
@@ -1652,13 +1630,7 @@ fn server_reply(st: &mut FakeState, device_id: &str) -> HttpResponse {
         "updates_until": st.updates_until,
         "features": {},
     });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let sig = ed25519_dalek::SigningKey::from_bytes(&SERVER_SEED).sign(&bytes);
-    let licence = format!(
-        "{}.{}",
-        URL_SAFE_NO_PAD.encode(&bytes),
-        URL_SAFE_NO_PAD.encode(sig.to_bytes())
-    );
+    let licence = mint(&SERVER_SEED, &payload.to_string());
     reply(
         200,
         json!({"token": token, "entitlement_token": token, "licence": licence}),
@@ -2810,7 +2782,6 @@ fn send_message(
     kind: &str,
     body: Value,
 ) -> bool {
-    use ed25519_dalek::Signer;
     let channel = channel_name(product, device_id);
     if !st.channel_subscribed.contains(&channel) {
         return false;
@@ -2820,13 +2791,7 @@ fn send_message(
         "v": 1, "typ": "instance_message", "kid": SERVER_KID, "id": format!("01FAKE{n:020}"),
         "type": kind, "product": product, "device_id": device_id, "iat": unix_now(), "body": body,
     });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let sig = ed25519_dalek::SigningKey::from_bytes(&SERVER_SEED).sign(&bytes);
-    let token = format!(
-        "{}.{}",
-        URL_SAFE_NO_PAD.encode(&bytes),
-        URL_SAFE_NO_PAD.encode(sig.to_bytes())
-    );
+    let token = mint(&SERVER_SEED, &payload.to_string());
     let data = json!({"message": token}).to_string();
     st.channel_outbox.push((channel, kind.to_string(), data));
     true

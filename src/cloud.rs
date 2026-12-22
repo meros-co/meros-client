@@ -898,25 +898,8 @@ pub fn verify_pack(
     let header = decode(header)?;
     let payload = decode(payload)?;
     let kid = header["kid"].as_str().unwrap_or_default();
-    let key = keys
-        .iter()
-        .find(|(k, _)| *k == kid)
-        .map(|(_, v)| *v)
-        .ok_or_else(|| format!("unknown signing key: {kid}"))?;
-    let key: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(key)
-        .ok()
-        .and_then(|k| k.try_into().ok())
-        .ok_or("product key must be 32 bytes of base64url")?;
-    let sig = URL_SAFE_NO_PAD
-        .decode(signature)
-        .map_err(|_| "signature not base64url")?;
-    let sig =
-        ed25519_dalek::Signature::from_slice(&sig).map_err(|_| "signature must be 64 bytes")?;
-    ed25519_dalek::VerifyingKey::from_bytes(&key)
-        .map_err(|_| "product key is not a valid Ed25519 point")?
-        .verify_strict(signed.as_bytes(), &sig)
-        .map_err(|_| "signature verification failed")?;
+    meros_entitlement::verify_signature(keys, kid, signed.as_bytes(), signature)
+        .map_err(|e| e.to_string())?;
     Ok((header, payload))
 }
 

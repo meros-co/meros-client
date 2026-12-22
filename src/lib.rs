@@ -41,6 +41,7 @@ pub mod http;
 pub mod instance;
 pub mod license;
 pub mod server;
+mod signed;
 pub mod support;
 
 #[cfg(feature = "loopback")]

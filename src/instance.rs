@@ -7,9 +7,6 @@
 
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -105,33 +102,12 @@ pub fn verify_members(
     device_id: &str,
     device_pubkey: &str,
 ) -> Result<MembersStatement, String> {
-    let (payload_b64, sig_b64) = statement
-        .trim()
-        .split_once('.')
-        .ok_or("malformed statement")?;
-    let payload = URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .map_err(|_| "payload not base64url")?;
-    let sig = URL_SAFE_NO_PAD
-        .decode(sig_b64)
-        .map_err(|_| "signature not base64url")?;
-    let sig = Signature::from_slice(&sig).map_err(|_| "signature must be 64 bytes")?;
-    let s: MembersStatement =
-        serde_json::from_slice(&payload).map_err(|e| format!("invalid payload: {e}"))?;
-    let key = keys
-        .iter()
-        .find(|(kid, _)| *kid == s.kid)
-        .map(|(_, k)| *k)
-        .ok_or_else(|| format!("unknown signing key: {}", s.kid))?;
-    let key: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(key)
-        .ok()
-        .and_then(|k| k.try_into().ok())
-        .ok_or("product key must be 32 bytes of base64url")?;
-    VerifyingKey::from_bytes(&key)
-        .map_err(|_| "product key is not a valid Ed25519 point")?
-        .verify_strict(&payload, &sig)
-        .map_err(|_| "signature verification failed")?;
+    let s: MembersStatement = crate::signed::verified_payload(
+        keys,
+        statement,
+        "malformed statement",
+        |s: &MembersStatement| &s.kid,
+    )?;
     if s.v != 1 || s.typ != "instance_members" {
         return Err("not a members statement".into());
     }
@@ -409,30 +385,12 @@ pub fn verify_message(
     product: &str,
     device_id: &str,
 ) -> Result<InstanceMessage, String> {
-    let (payload_b64, sig_b64) = token.trim().split_once('.').ok_or("malformed message")?;
-    let payload = URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .map_err(|_| "payload not base64url")?;
-    let sig = URL_SAFE_NO_PAD
-        .decode(sig_b64)
-        .map_err(|_| "signature not base64url")?;
-    let sig = Signature::from_slice(&sig).map_err(|_| "signature must be 64 bytes")?;
-    let m: InstanceMessage =
-        serde_json::from_slice(&payload).map_err(|e| format!("invalid payload: {e}"))?;
-    let key = keys
-        .iter()
-        .find(|(kid, _)| *kid == m.kid)
-        .map(|(_, k)| *k)
-        .ok_or_else(|| format!("unknown signing key: {}", m.kid))?;
-    let key: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(key)
-        .ok()
-        .and_then(|k| k.try_into().ok())
-        .ok_or("product key must be 32 bytes of base64url")?;
-    VerifyingKey::from_bytes(&key)
-        .map_err(|_| "product key is not a valid Ed25519 point")?
-        .verify_strict(&payload, &sig)
-        .map_err(|_| "signature verification failed")?;
+    let m: InstanceMessage = crate::signed::verified_payload(
+        keys,
+        token,
+        "malformed message",
+        |m: &InstanceMessage| &m.kid,
+    )?;
     if m.v != 1 || m.typ != "instance_message" {
         return Err("not an instance message".into());
     }

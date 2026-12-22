@@ -11,9 +11,6 @@
 
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -384,33 +381,12 @@ pub fn verify_licence(
     device_id: &str,
     device_pubkey: &str,
 ) -> Result<ServerLicence, String> {
-    let (payload_b64, sig_b64) = statement
-        .trim()
-        .split_once('.')
-        .ok_or("malformed statement")?;
-    let payload = URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .map_err(|_| "payload not base64url")?;
-    let sig = URL_SAFE_NO_PAD
-        .decode(sig_b64)
-        .map_err(|_| "signature not base64url")?;
-    let sig = Signature::from_slice(&sig).map_err(|_| "signature must be 64 bytes")?;
-    let l: ServerLicence =
-        serde_json::from_slice(&payload).map_err(|e| format!("invalid payload: {e}"))?;
-    let key = keys
-        .iter()
-        .find(|(kid, _)| *kid == l.kid)
-        .map(|(_, k)| *k)
-        .ok_or_else(|| format!("unknown signing key: {}", l.kid))?;
-    let key: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(key)
-        .ok()
-        .and_then(|k| k.try_into().ok())
-        .ok_or("product key must be 32 bytes of base64url")?;
-    VerifyingKey::from_bytes(&key)
-        .map_err(|_| "product key is not a valid Ed25519 point")?
-        .verify_strict(&payload, &sig)
-        .map_err(|_| "signature verification failed")?;
+    let l: ServerLicence = crate::signed::verified_payload(
+        keys,
+        statement,
+        "malformed statement",
+        |l: &ServerLicence| &l.kid,
+    )?;
     if l.v != 1 || l.typ != "server_licence" {
         return Err("not a Server statement".into());
     }

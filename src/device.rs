@@ -202,15 +202,11 @@ where
 pub mod testing {
     use std::sync::Mutex;
 
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use ed25519_dalek::{Signer, SigningKey};
-
     use super::*;
 
     pub struct TestDevice {
         pub id: String,
-        key: SigningKey,
+        seed: [u8; 32],
         /// The applied token, if any.
         pub token: Mutex<Option<String>>,
         /// Tokens [`apply_token`](LicenseDevice::apply_token) refuses.
@@ -227,7 +223,7 @@ pub mod testing {
             }
             TestDevice {
                 id: id.to_string(),
-                key: SigningKey::from_bytes(&seed),
+                seed,
                 token: Mutex::new(None),
                 refuse: Mutex::new(None),
                 model: "SM-X518U".into(),
@@ -252,17 +248,18 @@ pub mod testing {
         fn identity(&self) -> Option<DeviceIdentity> {
             Some(DeviceIdentity {
                 id: self.id.clone(),
-                pubkey: URL_SAFE_NO_PAD.encode(self.key.verifying_key().to_bytes()),
+                pubkey: meros_entitlement::public_key(&self.seed),
             })
         }
 
         fn sign(&self, method: &str, path: &str, ts: i64) -> Option<String> {
-            let input = format!("{method}|{path}|{}|{ts}", self.id);
-            Some(URL_SAFE_NO_PAD.encode(self.key.sign(input.as_bytes()).to_bytes()))
+            Some(meros_entitlement::sign_request(
+                &self.seed, method, path, &self.id, ts,
+            ))
         }
 
         fn sign_message(&self, message: &str) -> Option<String> {
-            Some(URL_SAFE_NO_PAD.encode(self.key.sign(message.as_bytes()).to_bytes()))
+            Some(meros_entitlement::sign_message(&self.seed, message))
         }
     }
 
