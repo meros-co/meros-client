@@ -40,6 +40,7 @@ pub mod events;
 pub mod http;
 pub mod instance;
 pub mod license;
+mod requests;
 pub mod server;
 mod signed;
 pub mod support;
@@ -87,6 +88,7 @@ pub use instance::{
 pub use license::{
     AuthResult, LicenseClient, LicenseConfig, LicenseLink, LicenseSeat, SignInClaim,
 };
+pub use requests::RetryRule;
 pub use server::{
     ServerConfig, ServerDevice, ServerLicence, ServerLicenseClient, ServerRenewal, verify_licence,
 };

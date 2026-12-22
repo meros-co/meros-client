@@ -17,6 +17,9 @@ use crate::Error;
 use crate::auth::AccessTokenSource;
 use crate::device::LicenseDevice;
 use crate::http::{HttpRequest, HttpResponse, Transport, unix_now};
+use crate::requests::{
+    DeviceBlock, NameStyle, RetryRule, send_as_user, signed_json, signed_out, with_bearer,
+};
 
 /// Which license service and app this client speaks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +108,7 @@ pub struct LicenseClient {
     transport: Arc<dyn Transport>,
     device: Arc<dyn LicenseDevice>,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    retry: RetryRule,
     on_changed: Option<Hook>,
     on_activated: Option<Hook>,
 }
@@ -120,6 +124,7 @@ impl LicenseClient {
             transport,
             device,
             now: Arc::new(unix_now),
+            retry: RetryRule::Any401,
             on_changed: None,
             on_activated: None,
         }
@@ -139,6 +144,13 @@ impl LicenseClient {
     /// every time.
     pub fn on_activated(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.on_activated = Some(Arc::new(hook));
+        self
+    }
+
+    /// Which refusals of the user's token to try again with a fresh one;
+    /// any `401` unless set.
+    pub fn with_retry(mut self, rule: RetryRule) -> Self {
+        self.retry = rule;
         self
     }
 
@@ -180,48 +192,48 @@ impl LicenseClient {
         format!("{}{path}", self.config.base_url)
     }
 
-    fn identity(&self) -> Result<crate::DeviceIdentity, Error> {
-        self.device.identity().ok_or_else(Error::no_identity)
+    /// `fields` signed by the device for `method` and `path`, naming it by id.
+    fn signed(&self, method: &str, path: &str, fields: Value) -> Result<Value, Error> {
+        signed_json(
+            self.device.as_ref(),
+            (method, path),
+            (self.now)(),
+            None,
+            fields,
+        )
     }
 
-    fn sig(&self, method: &str, path: &str, ts: i64) -> Result<String, Error> {
-        self.device
-            .sign(method, path, ts)
-            .ok_or_else(Error::no_identity)
-    }
-
-    /// The `device{…}` block sent in self-signed requests.
-    fn device_block(&self, device_name: Option<&str>) -> Result<Value, Error> {
-        let id = self.identity()?;
-        let model = self.device.model();
-        let mut name = device_name.unwrap_or("").trim().to_string();
-        if name.is_empty() {
-            name = self.device.name().unwrap_or_default().trim().to_string();
-        }
-        if name.is_empty() {
-            name = format!(
-                "{} {} ({model})",
-                self.config.app_name,
-                std::env::consts::OS
-            );
-        }
-        Ok(json!({
-            "id": id.id,
-            "pubkey": id.pubkey,
-            "name": name,
-            "model": model,
-            "app_version": self.config.app_version,
-        }))
+    /// Like [`signed`](Self::signed), with the whole `device{…}` block.
+    fn self_signed(
+        &self,
+        method: &str,
+        path: &str,
+        device_name: Option<&str>,
+        fields: Value,
+    ) -> Result<Value, Error> {
+        let block = DeviceBlock {
+            app_name: &self.config.app_name,
+            app_version: &self.config.app_version,
+            model: self.device.model(),
+            names: [device_name.map(str::to_string), self.device.name()],
+            style: NameStyle::WithOs,
+        };
+        signed_json(
+            self.device.as_ref(),
+            (method, path),
+            (self.now)(),
+            Some(block),
+            fields,
+        )
     }
 
     fn activate_body(&self, license_key: &str, device_name: Option<&str>) -> Result<Value, Error> {
-        let ts = (self.now)();
-        Ok(json!({
-            "license_key": license_key.trim(),
-            "device": self.device_block(device_name)?,
-            "ts": ts,
-            "sig": self.sig("POST", "/v1/device/activate", ts)?,
-        }))
+        self.self_signed(
+            "POST",
+            "/v1/device/activate",
+            device_name,
+            json!({"license_key": license_key.trim()}),
+        )
     }
 
     async fn post(&self, path: &str, body: &Value) -> Result<HttpResponse, Error> {
@@ -288,13 +300,8 @@ impl LicenseClient {
         device_name: Option<&str>,
     ) -> Result<(), Error> {
         let path = "/v1/apple/redeem";
-        let ts = (self.now)();
-        let body = json!({
-            "signed_transaction": signed_transaction,
-            "device": self.device_block(device_name)?,
-            "ts": ts,
-            "sig": self.sig("POST", path, ts)?,
-        });
+        let fields = json!({"signed_transaction": signed_transaction});
+        let body = self.self_signed("POST", path, device_name, fields)?;
         let r = self.post(path, &body).await?;
         if r.status != 200 {
             return Err(self.refused(&r));
@@ -307,12 +314,7 @@ impl LicenseClient {
     /// "Manage online": the website for the account this device holds a
     /// seat on, as a device-signed link (virtual path `/manage`).
     pub fn manage_url(&self) -> Result<String, Error> {
-        let ts = (self.now)();
-        let blob = json!({
-            "device_id": self.identity()?.id,
-            "ts": ts,
-            "sig": self.sig("GET", "/manage", ts)?,
-        });
+        let blob = self.signed("GET", "/manage", json!({}))?;
         Ok(format!(
             "{}?request={}",
             self.url("/manage"),
@@ -324,12 +326,7 @@ impl LicenseClient {
     /// the user signs in there (virtual path `/claim`). The site answers with
     /// a [`LicenseLink::Claim`] deep link.
     pub fn browser_claim_url(&self) -> Result<String, Error> {
-        let ts = (self.now)();
-        let blob = json!({
-            "device": self.device_block(None)?,
-            "ts": ts,
-            "sig": self.sig("GET", "/claim", ts)?,
-        });
+        let blob = self.self_signed("GET", "/claim", None, json!({}))?;
         Ok(format!(
             "{}?request={}",
             self.url("/claim"),
@@ -367,19 +364,15 @@ impl LicenseClient {
     /// admin released the seat) or `unknown_device` drops the entitlement.
     pub async fn renew(&self, device_info: Map<String, Value>) -> bool {
         let path = "/v1/device/renew";
-        let (Ok(id), ts) = (self.identity(), (self.now)()) else {
-            return false;
-        };
-        let Ok(sig) = self.sig("POST", path, ts) else {
-            return false;
-        };
         let mut info = Map::new();
         info.insert(
             "app_version".into(),
             Value::String(self.config.app_version.clone()),
         );
         info.extend(device_info);
-        let body = json!({"device_id": id.id, "ts": ts, "sig": sig, "device_info": info});
+        let Ok(body) = self.signed("POST", path, json!({"device_info": info})) else {
+            return false;
+        };
         let Ok(r) = self.post(path, &body).await else {
             return false; // offline: grace covers it
         };
@@ -397,9 +390,7 @@ impl LicenseClient {
     /// Releases this device's seat and clears the local entitlement.
     pub async fn release(&self) -> Result<(), Error> {
         let path = "/v1/device/release";
-        let id = self.identity()?;
-        let ts = (self.now)();
-        let body = json!({"device_id": id.id, "ts": ts, "sig": self.sig("POST", path, ts)?});
+        let body = self.signed("POST", path, json!({}))?;
         let r = self.post(path, &body).await?;
         if r.status != 200 {
             return Err(self.refused(&r));
@@ -421,14 +412,8 @@ impl LicenseClient {
         device_name: Option<&str>,
     ) -> Result<AuthResult, Error> {
         let path = "/v1/account/authenticate";
-        let ts = (self.now)();
-        let body = json!({
-            "device": self.device_block(device_name)?,
-            "email": email.trim(),
-            "password": password,
-            "ts": ts,
-            "sig": self.sig("POST", path, ts)?,
-        });
+        let fields = json!({"email": email.trim(), "password": password});
+        let body = self.self_signed("POST", path, device_name, fields)?;
         let r = self.post(path, &body).await?;
         if r.status != 200 {
             return Err(self.refused(&r));
@@ -439,15 +424,8 @@ impl LicenseClient {
     /// Completes 2FA with a 6-digit TOTP or a recovery code.
     pub async fn authenticate_totp(&self, session: &str, code: &str) -> Result<AuthResult, Error> {
         let path = "/v1/account/authenticate/totp";
-        let id = self.identity()?;
-        let ts = (self.now)();
-        let body = json!({
-            "device_id": id.id,
-            "session": session,
-            "code": code.trim(),
-            "ts": ts,
-            "sig": self.sig("POST", path, ts)?,
-        });
+        let fields = json!({"session": session, "code": code.trim()});
+        let body = self.signed("POST", path, fields)?;
         let r = self.post(path, &body).await?;
         if r.status != 200 {
             return Err(self.refused(&r));
@@ -459,9 +437,7 @@ impl LicenseClient {
     /// entitlement. A device already holding a seat gets a fresh token.
     pub async fn claim(&self, session: &str) -> Result<(), Error> {
         let path = "/v1/account/claim";
-        let id = self.identity()?;
-        let ts = (self.now)();
-        let body = json!({"device_id": id.id, "session": session, "ts": ts, "sig": self.sig("POST", path, ts)?});
+        let body = self.signed("POST", path, json!({"session": session}))?;
         let r = self.post(path, &body).await?;
         if r.status != 200 {
             return Err(self.refused(&r));
@@ -473,8 +449,8 @@ impl LicenseClient {
 
     // With the app's own Sign in with Meros token.
 
-    /// A bearer request to the license base, retried once with a fresh
-    /// token on any 401.
+    /// A request to the license base with the user's token, tried again with
+    /// a fresh one by this client's [`RetryRule`].
     async fn with_account(
         &self,
         token: &dyn AccessTokenSource,
@@ -482,38 +458,21 @@ impl LicenseClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<HttpResponse, Error> {
-        let request = |access: String| {
-            let mut r = HttpRequest::new(method, self.url(path))
-                .header("Authorization", format!("Bearer {access}"))
+        send_as_user(self.transport.as_ref(), Some(token), self.retry, |access| {
+            let r = with_bearer(HttpRequest::new(method, self.url(path)), access)
                 .header("Accept", "application/json");
-            if let Some(b) = body {
-                r = r.json(b);
+            match body {
+                Some(b) => r.json(b),
+                None => r,
             }
-            r
-        };
-        let r = self
-            .transport
-            .send(request(token.access_token(false).await?))
-            .await?;
-        if r.status != 401 {
-            return Ok(r);
-        }
-        self.transport
-            .send(request(token.access_token(true).await?))
-            .await
+        })
+        .await
     }
 
     /// Fails with the server's code; a bare 401 (Laravel's guard says only
     /// "Unauthenticated.") becomes `unauthenticated`.
     fn refused_account(&self, r: &HttpResponse) -> Error {
-        if r.status == 401 && r.error_code().is_none() {
-            return Error::new(
-                Some(401),
-                "unauthenticated",
-                "Sign in with Meros again to continue.",
-            );
-        }
-        self.refused(r)
+        signed_out(r).unwrap_or_else(|| self.refused(r))
     }
 
     /// Claims a license for this device with the user's Meros sign-in, in
@@ -527,9 +486,7 @@ impl LicenseClient {
         device_name: Option<&str>,
     ) -> Result<(), Error> {
         let path = "/v1/account/claim";
-        let device = self.device_block(device_name)?;
-        let ts = (self.now)();
-        let body = json!({"device": device, "ts": ts, "sig": self.sig("POST", path, ts)?});
+        let body = self.self_signed("POST", path, device_name, json!({}))?;
         let r = self.with_account(token, "POST", path, Some(&body)).await?;
         if r.status != 200 {
             return Err(self.refused_account(&r));

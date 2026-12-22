@@ -17,6 +17,7 @@ use crate::Error;
 use crate::auth::AccessTokenSource;
 use crate::device::DeviceSigner;
 use crate::http::{HttpRequest, HttpResponse, Transport, segment, unix_now, with_query};
+use crate::requests::{RetryRule, send_as_user, with_bearer};
 
 /// A synced profile: its top-level keys, and when each was last written.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -191,28 +192,24 @@ impl MerosCloud {
         body: Option<&Value>,
         account: Option<&str>,
     ) -> Result<HttpResponse, Error> {
-        let request = |token: String| {
-            let mut r = HttpRequest::new(method, url.clone())
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Accept", "application/json");
-            if let Some(a) = account {
-                r = r.header("X-Meros-Account", a);
-            }
-            if let Some(b) = body {
-                r = r.json(b);
-            }
-            r
-        };
-        let mut r = self
-            .transport
-            .send(request(self.token.access_token(false).await?))
-            .await?;
-        if r.status == 401 {
-            r = self
-                .transport
-                .send(request(self.token.access_token(true).await?))
-                .await?;
-        }
+        let token = self.token.as_ref();
+        let r = send_as_user(
+            self.transport.as_ref(),
+            Some(token),
+            RetryRule::Any401,
+            |access| {
+                let mut r = with_bearer(HttpRequest::new(method, url.clone()), access)
+                    .header("Accept", "application/json");
+                if let Some(a) = account {
+                    r = r.header("X-Meros-Account", a);
+                }
+                if let Some(b) = body {
+                    r = r.json(b);
+                }
+                r
+            },
+        )
+        .await?;
         if r.status >= 400 {
             return Err(Error::from_response(&r));
         }
@@ -627,13 +624,6 @@ impl MerosCloud {
             .value())
     }
 
-    /// Mints a single-use login token for a connected service (`audience`)
-    /// from this user's session, so that service can sign the same user in
-    /// as its own client (`POST /oauth/sso/ticket`). `code_challenge` is the
-    /// service's S256 challenge where it uses PKCE; `acr_values` such as
-    /// `urn:meros:acr:mfa` asks for a two-factor sign-in. Returns
-    /// `{login_token, token_type, expires_in, audience, client_id}`.
-    /// Refusals include `invalid_target` and `mfa_required`.
     /// Registers `device` for `product` under the signed-in user's account
     /// (their team if they're on one), with a session of the product's
     /// Server client or its console password client (`devices:write`). The
@@ -699,6 +689,13 @@ impl MerosCloud {
         Ok(r)
     }
 
+    /// Mints a single-use login token for a connected service (`audience`)
+    /// from this user's session, so that service can sign the same user in
+    /// as its own client (`POST /oauth/sso/ticket`). `code_challenge` is the
+    /// service's S256 challenge where it uses PKCE; `acr_values` such as
+    /// `urn:meros:acr:mfa` asks for a two-factor sign-in. Returns
+    /// `{login_token, token_type, expires_in, audience, client_id}`.
+    /// Refusals include `invalid_target` and `mfa_required`.
     pub async fn login_token(
         &self,
         audience: &str,
@@ -841,33 +838,25 @@ impl MerosFeeds {
         etag: Option<&str>,
         account: Option<&str>,
     ) -> Result<HttpResponse, Error> {
-        let request = |access: Option<String>| {
-            let mut r =
-                HttpRequest::new("GET", url.to_string()).header("Accept", "application/json");
-            if let Some(a) = access {
-                r = r.header("Authorization", format!("Bearer {a}"));
-            }
-            if let Some(e) = etag {
-                r = r.header("If-None-Match", e);
-            }
-            if let Some(a) = account {
-                r = r.header("X-Meros-Account", a);
-            }
-            r
-        };
-        let access = match &self.token {
-            Some(t) => Some(t.access_token(false).await?),
-            None => None,
-        };
-        let mut r = self.transport.send(request(access)).await?;
-        if r.status == 401
-            && let Some(t) = &self.token
-        {
-            r = self
-                .transport
-                .send(request(Some(t.access_token(true).await?)))
-                .await?;
-        }
+        let r = send_as_user(
+            self.transport.as_ref(),
+            self.token.as_deref(),
+            RetryRule::Any401,
+            |access| {
+                let mut r = with_bearer(
+                    HttpRequest::new("GET", url.to_string()).header("Accept", "application/json"),
+                    access,
+                );
+                if let Some(e) = etag {
+                    r = r.header("If-None-Match", e);
+                }
+                if let Some(a) = account {
+                    r = r.header("X-Meros-Account", a);
+                }
+                r
+            },
+        )
+        .await?;
         if r.status >= 400 {
             return Err(Error::from_response(&r));
         }

@@ -12,6 +12,7 @@ use crate::Error;
 use crate::auth::AccessTokenSource;
 use crate::device::DeviceSigner;
 use crate::http::{HttpRequest, HttpResponse, Transport, segment, unix_now};
+use crate::requests::{RetryRule, send_as_user, signed_json, with_bearer};
 
 /// A ticket's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,15 +139,6 @@ impl SupportApi {
         self
     }
 
-    fn sign(&self, method: &str, path: &str, ts: i64) -> Result<(String, String), Error> {
-        let id = self.signer.identity().ok_or_else(Error::no_identity)?;
-        let sig = self
-            .signer
-            .sign(method, path, ts)
-            .ok_or_else(Error::no_identity)?;
-        Ok((id.id, sig))
-    }
-
     fn refused(&self, r: &HttpResponse) -> Error {
         let e = Error::from_response(r);
         if let Some(h) = &self.on_device_rejected {
@@ -155,12 +147,14 @@ impl SupportApi {
         e
     }
 
-    async fn post(&self, path: &str, mut body: Value) -> Result<HttpResponse, Error> {
-        let ts = (self.now)();
-        let (id, sig) = self.sign("POST", path, ts)?;
-        body["device_id"] = json!(id);
-        body["ts"] = json!(ts);
-        body["sig"] = json!(sig);
+    async fn post(&self, path: &str, body: Value) -> Result<HttpResponse, Error> {
+        let body = signed_json(
+            self.signer.as_ref(),
+            ("POST", path),
+            (self.now)(),
+            None,
+            body,
+        )?;
         let r = self
             .transport
             .send(HttpRequest::new("POST", format!("{}{path}", self.base_url)).json(&body))
@@ -173,7 +167,11 @@ impl SupportApi {
 
     async fn get(&self, path: &str) -> Result<HttpResponse, Error> {
         let ts = (self.now)();
-        let (id, sig) = self.sign("GET", path, ts)?;
+        let id = self.signer.identity().ok_or_else(Error::no_identity)?.id;
+        let sig = self
+            .signer
+            .sign("GET", path, ts)
+            .ok_or_else(Error::no_identity)?;
         let r = self
             .transport
             .send(
@@ -347,25 +345,21 @@ impl AccountSupportApi {
         url: String,
         body: Option<&Value>,
     ) -> Result<HttpResponse, Error> {
-        let request = |token: String| {
-            let mut r = HttpRequest::new(method, url.clone())
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Accept", "application/json");
-            if let Some(b) = body {
-                r = r.json(b);
-            }
-            r
-        };
-        let mut r = self
-            .transport
-            .send(request(self.token.access_token(false).await?))
-            .await?;
-        if r.status == 401 {
-            r = self
-                .transport
-                .send(request(self.token.access_token(true).await?))
-                .await?;
-        }
+        let token = self.token.as_ref();
+        let r = send_as_user(
+            self.transport.as_ref(),
+            Some(token),
+            RetryRule::Any401,
+            |access| {
+                let r = with_bearer(HttpRequest::new(method, url.clone()), access)
+                    .header("Accept", "application/json");
+                match body {
+                    Some(b) => r.json(b),
+                    None => r,
+                }
+            },
+        )
+        .await?;
         if !r.ok() {
             return Err(Error::from_response(&r));
         }

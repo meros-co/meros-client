@@ -10,7 +10,8 @@ use common::*;
 use meros_client::testing::TestDevice;
 use meros_client::{
     AccessTokenSource, BoxFuture, DeviceIdentity, DeviceSigner, Error, HttpRequest, HttpResponse,
-    LicenseClient, LicenseConfig, ServerConfig, ServerDevice, ServerLicenseClient, Transport,
+    LicenseClient, LicenseConfig, RetryRule, ServerConfig, ServerDevice, ServerLicenseClient,
+    Transport,
 };
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -219,4 +220,22 @@ async fn each_client_keeps_its_rule_for_a_refused_sign_in() {
         (e.code.as_str(), bearers(&t)),
         ("bad_signature", vec!["Bearer at-0".to_string()])
     );
+}
+
+/// The rule is a setting on both clients.
+#[tokio::test]
+async fn either_client_can_take_the_other_rule() {
+    let coded = json!({"error": "bad_signature", "message": "Bad."});
+    let t = Answer::new(401, coded.clone());
+    let _ = license(&t, TestDevice::new("dev-1"))
+        .with_retry(RetryRule::Unexplained401)
+        .claim_with_account(&Tokens::default(), None)
+        .await;
+    assert_eq!(t.sent().len(), 1);
+    let t = Answer::new(401, coded);
+    let _ = server(&t)
+        .with_retry(RetryRule::Any401)
+        .activate_with_login(&Tokens::default(), None, None)
+        .await;
+    assert_eq!(t.sent().len(), 2);
 }

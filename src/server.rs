@@ -18,6 +18,9 @@ use crate::Error;
 use crate::auth::AccessTokenSource;
 use crate::device::DeviceSigner;
 use crate::http::{HttpRequest, HttpResponse, Transport, unix_now};
+use crate::requests::{
+    DeviceBlock, NameStyle, RetryRule, send_as_user, signed_json, signed_out, with_bearer,
+};
 
 /// The instance as the license service sees it. The key stays with
 /// whatever already holds it; the client only asks for an id, a public key
@@ -77,6 +80,7 @@ pub struct ServerLicenseClient {
     transport: Arc<dyn Transport>,
     device: Arc<dyn ServerDevice>,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    retry: RetryRule,
     on_changed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -91,6 +95,7 @@ impl ServerLicenseClient {
             transport,
             device,
             now: Arc::new(unix_now),
+            retry: RetryRule::Unexplained401,
             on_changed: None,
         }
     }
@@ -99,6 +104,13 @@ impl ServerLicenseClient {
     /// released, revoked).
     pub fn on_changed(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.on_changed = Some(Arc::new(hook));
+        self
+    }
+
+    /// Which refusals of the user's token to try again with a fresh one;
+    /// only a `401` that gives no reason unless set.
+    pub fn with_retry(mut self, rule: RetryRule) -> Self {
+        self.retry = rule;
         self
     }
 
@@ -118,31 +130,48 @@ impl ServerLicenseClient {
         format!("{}{path}", self.config.base_url)
     }
 
-    fn signed(&self, path: &str, ts: i64) -> Result<(crate::DeviceIdentity, String), Error> {
-        let id = self.device.identity().ok_or_else(Error::no_identity)?;
-        let sig = self
-            .device
-            .sign("POST", path, ts)
-            .ok_or_else(Error::no_identity)?;
-        Ok((id, sig))
+    /// `fields` for this product, signed by the instance and naming it by id.
+    fn signed(&self, path: &str, fields: Value) -> Result<Value, Error> {
+        self.sign(path, None, fields)
     }
 
-    fn device_block(&self, id: &crate::DeviceIdentity, device_name: Option<&str>) -> Value {
-        let model = self.device.model();
-        let mut name = device_name.unwrap_or("").trim().to_string();
-        if name.is_empty() {
-            name = self.device.name().unwrap_or_default().trim().to_string();
-        }
-        if name.is_empty() {
-            name = format!("{} ({model})", self.config.app_name);
-        }
-        json!({
-            "id": id.id,
-            "pubkey": id.pubkey,
-            "name": name,
-            "model": model,
-            "app_version": self.config.app_version,
-        })
+    /// Like [`signed`](Self::signed), with the whole `device{…}` block.
+    fn self_signed(
+        &self,
+        path: &str,
+        device_name: Option<&str>,
+        fields: Value,
+    ) -> Result<Value, Error> {
+        let block = DeviceBlock {
+            app_name: &self.config.app_name,
+            app_version: &self.config.app_version,
+            model: self.device.model(),
+            names: [device_name.map(str::to_string), self.device.name()],
+            style: NameStyle::ModelOnly,
+        };
+        self.sign(path, Some(block), fields)
+    }
+
+    fn sign(
+        &self,
+        path: &str,
+        block: Option<DeviceBlock>,
+        mut fields: Value,
+    ) -> Result<Value, Error> {
+        fields["product"] = json!(self.config.product);
+        signed_json(
+            self.device.as_ref(),
+            ("POST", path),
+            (self.now)(),
+            block,
+            fields,
+        )
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<HttpResponse, Error> {
+        self.transport
+            .send(HttpRequest::new("POST", self.url(path)).json(body))
+            .await
     }
 
     fn apply(&self, r: &HttpResponse) -> Result<(), Error> {
@@ -175,19 +204,9 @@ impl ServerLicenseClient {
         device_name: Option<&str>,
     ) -> Result<(), Error> {
         let path = "/v1/device/activate";
-        let ts = (self.now)();
-        let (id, sig) = self.signed(path, ts)?;
-        let body = json!({
-            "product": self.config.product,
-            "license_key": license_key.trim(),
-            "device": self.device_block(&id, device_name),
-            "ts": ts,
-            "sig": sig,
-        });
-        let r = self
-            .transport
-            .send(HttpRequest::new("POST", self.url(path)).json(&body))
-            .await?;
+        let fields = json!({"license_key": license_key.trim()});
+        let body = self.self_signed(path, device_name, fields)?;
+        let r = self.post(path, &body).await?;
         if r.status != 200 {
             return Err(Error::from_response(&r));
         }
@@ -213,39 +232,19 @@ impl ServerLicenseClient {
         device_name: Option<&str>,
     ) -> Result<(), Error> {
         let path = "/v1/server/activate";
-        let ts = (self.now)();
-        let (id, sig) = self.signed(path, ts)?;
-        let mut body = json!({
-            "product": self.config.product,
-            "device": self.device_block(&id, device_name),
-            "ts": ts,
-            "sig": sig,
-        });
+        let mut fields = json!({});
         if let Some(a) = account_id {
-            body["account_id"] = json!(a);
+            fields["account_id"] = json!(a);
         }
-        let request = |access: String| {
-            HttpRequest::new("POST", self.url(path))
-                .header("Authorization", format!("Bearer {access}"))
+        let body = self.self_signed(path, device_name, fields)?;
+        let r = send_as_user(self.transport.as_ref(), Some(token), self.retry, |access| {
+            with_bearer(HttpRequest::new("POST", self.url(path)), access)
                 .header("Accept", "application/json")
                 .json(&body)
-        };
-        let mut r = self
-            .transport
-            .send(request(token.access_token(false).await?))
-            .await?;
-        if r.status == 401 && r.error_code().is_none() {
-            r = self
-                .transport
-                .send(request(token.access_token(true).await?))
-                .await?;
-        }
-        if r.status == 401 && r.error_code().is_none() {
-            return Err(Error::new(
-                Some(401),
-                "unauthenticated",
-                "Sign in with Meros again to continue.",
-            ));
+        })
+        .await?;
+        if let Some(e) = signed_out(&r) {
+            return Err(e);
         }
         if r.status != 200 {
             return Err(Error::from_response(&r));
@@ -257,26 +256,14 @@ impl ServerLicenseClient {
     /// fields reported with the renewal.
     pub async fn renew(&self, device_info: Map<String, Value>) -> ServerRenewal {
         let path = "/v1/device/renew";
-        let ts = (self.now)();
-        let (id, sig) = match self.signed(path, ts) {
-            Ok(v) => v,
-            Err(e) => return ServerRenewal::Kept(e),
-        };
         let mut info = Map::new();
         info.insert("app_version".into(), json!(self.config.app_version));
         info.extend(device_info);
-        let body = json!({
-            "product": self.config.product,
-            "device_id": id.id,
-            "ts": ts,
-            "sig": sig,
-            "device_info": info,
-        });
-        let r = match self
-            .transport
-            .send(HttpRequest::new("POST", self.url(path)).json(&body))
-            .await
-        {
+        let body = match self.signed(path, json!({"device_info": info})) {
+            Ok(b) => b,
+            Err(e) => return ServerRenewal::Kept(e),
+        };
+        let r = match self.post(path, &body).await {
             Ok(r) => r,
             Err(e) => return ServerRenewal::Kept(e),
         };
@@ -305,14 +292,8 @@ impl ServerLicenseClient {
     /// license can move to another instance.
     pub async fn release(&self) -> Result<(), Error> {
         let path = "/v1/device/release";
-        let ts = (self.now)();
-        let (id, sig) = self.signed(path, ts)?;
-        let body =
-            json!({"product": self.config.product, "device_id": id.id, "ts": ts, "sig": sig});
-        let r = self
-            .transport
-            .send(HttpRequest::new("POST", self.url(path)).json(&body))
-            .await?;
+        let body = self.signed(path, json!({}))?;
+        let r = self.post(path, &body).await?;
         if r.status != 200 {
             return Err(Error::from_response(&r));
         }

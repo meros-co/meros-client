@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 use crate::Error;
 use crate::auth::AccessTokenSource;
 use crate::http::{HttpRequest, Transport};
+use crate::requests::{RetryRule, send_as_user, with_bearer};
 
 /// The envelope format version.
 pub const ENVELOPE: u32 = 1;
@@ -446,23 +447,13 @@ impl Emitter {
         batch: &[Envelope],
     ) -> Result<(u64, u64, u64), Error> {
         let url = format!("{}/v1/events", collector.url.trim_end_matches('/'));
-        let send = |token: Option<String>| {
-            let mut r = HttpRequest::new("POST", url.clone()).json(&batch);
-            if let Some(t) = token {
-                r = r.header("Authorization", format!("Bearer {t}"));
-            }
-            self.transport.send(r)
-        };
-        let token = match &collector.token {
-            Some(t) => Some(t.access_token(false).await?),
-            None => None,
-        };
-        let mut r = send(token).await?;
-        if r.status == 401
-            && let Some(t) = &collector.token
-        {
-            r = send(Some(t.access_token(true).await?)).await?;
-        }
+        let r = send_as_user(
+            self.transport.as_ref(),
+            collector.token.as_deref(),
+            RetryRule::Any401,
+            |access| with_bearer(HttpRequest::new("POST", url.clone()).json(&batch), access),
+        )
+        .await?;
         if !r.ok() {
             return Err(Error::from_response(&r));
         }
