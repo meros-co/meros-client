@@ -82,6 +82,10 @@ name = "cli_state"
 required-features = ["cli", "fake"]
 
 [[test]]
+name = "entitlement_device"
+required-features = ["entitlement", "fake"]
+
+[[test]]
 name = "signed_requests"
 required-features = ["fake"]
 

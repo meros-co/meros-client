@@ -121,7 +121,7 @@ pub trait LicenseDevice: DeviceSigner {
 /// [`Store`]: meros_entitlement::Store
 #[cfg(feature = "entitlement")]
 pub struct EntitlementDevice<F: 'static> {
-    store: &'static meros_entitlement::Store<F>,
+    store: Held<F>,
     model: String,
     name: Option<String>,
 }
@@ -138,9 +138,40 @@ where
         name: Option<String>,
     ) -> Self {
         EntitlementDevice {
-            store,
+            store: Held::Static(store),
             model: model.into(),
             name,
+        }
+    }
+
+    /// Like [`new`](Self::new), for a Store made at run time.
+    pub fn shared(
+        store: std::sync::Arc<meros_entitlement::Store<F>>,
+        model: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
+        EntitlementDevice {
+            store: Held::Shared(store),
+            model: model.into(),
+            name,
+        }
+    }
+}
+
+/// A Store that lives as long as the app, or as long as its holders.
+#[cfg(feature = "entitlement")]
+enum Held<F: 'static> {
+    Static(&'static meros_entitlement::Store<F>),
+    Shared(std::sync::Arc<meros_entitlement::Store<F>>),
+}
+
+#[cfg(feature = "entitlement")]
+impl<F> std::ops::Deref for Held<F> {
+    type Target = meros_entitlement::Store<F>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Held::Static(s) => s,
+            Held::Shared(s) => s,
         }
     }
 }
@@ -163,6 +194,10 @@ where
             .sign_request(method, path, ts)
             .map(|(_, sig)| sig)
     }
+
+    fn sign_message(&self, message: &str) -> Option<String> {
+        self.store.sign_message(message).map(|(_, sig)| sig)
+    }
 }
 
 #[cfg(feature = "entitlement")]
@@ -179,13 +214,7 @@ where
     }
 
     fn has_entitlement(&self) -> bool {
-        matches!(
-            self.store.current(),
-            Some((
-                meros_entitlement::Validity::Valid | meros_entitlement::Validity::Grace,
-                _
-            ))
-        )
+        self.store.status().active()
     }
 
     fn model(&self) -> String {
