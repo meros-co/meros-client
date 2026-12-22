@@ -1188,7 +1188,7 @@ dependencies = [
 [[package]]
 name = "meros-entitlement"
 version = "0.1.0"
-source = "git+https://github.com/meros-co/entitlements.git?branch=main#b499c86d60221384370d02ecc7f516d2a924e145"
+source = "git+https://github.com/meros-co/entitlements.git?branch=main#5de2df70d531b8669e6ddac03e6d37bd273ff245"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
