@@ -63,9 +63,10 @@ pub use auth::{
     SignedIn, StaticToken, TokenStore, TwoFactorChallenge,
 };
 pub use cloud::{
-    DeviceRegistration, FeedResponse, MerosAccount, MerosCloud, MerosDoc, MerosDocInfo,
-    MerosDocVersion, MerosFeeds, MerosFile, MerosPack, MerosProfile, canonical_json, content_hash,
-    file_hash, verify_pack,
+    DeviceRegistration, ENTITLEMENT_GRACE_SECS, EntitlementAnswer, EntitlementCache, FeedResponse,
+    HeldEntitlements, MerosAccount, MerosCloud, MerosDoc, MerosDocInfo, MerosDocVersion,
+    MerosFeeds, MerosFile, MerosPack, MerosProfile, canonical_json, content_hash, file_hash,
+    verify_pack,
 };
 #[cfg(feature = "entitlement")]
 pub use device::EntitlementDevice;

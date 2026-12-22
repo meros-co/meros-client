@@ -9,14 +9,16 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::Error;
 use crate::auth::AccessTokenSource;
 use crate::device::DeviceSigner;
-use crate::http::{HttpRequest, HttpResponse, Transport, segment, unix_now, with_query};
+use crate::http::{
+    HttpRequest, HttpResponse, Transport, parse_rfc3339, segment, unix_now, with_query,
+};
 use crate::requests::{RetryRule, send_as_user, with_bearer};
 
 /// A synced profile: its top-level keys, and when each was last written.
@@ -160,12 +162,85 @@ pub struct DeviceRegistration {
     pub registered_at: String,
 }
 
+/// How long a cached entitlement is honored offline after it expires.
+pub const ENTITLEMENT_GRACE_SECS: i64 = 30 * 86_400;
+
+/// An account's entitlements for a product, as kept for offline use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntitlementAnswer {
+    #[serde(default)]
+    pub account_id: Value,
+    /// The enabled feature flags.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// `free` or `pro`.
+    #[serde(default)]
+    pub tier: String,
+    /// The soonest expiry across the product's entitlements (RFC 3339);
+    /// None when nothing expires.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// When the service gave this answer (unix seconds).
+    #[serde(default)]
+    pub fetched_at: i64,
+}
+
+/// Where the app keeps the last entitlements answer per product and account
+/// (None: the user's default account). One user's answers must not reach
+/// another's, so the app keeps them with the session and clears them at
+/// sign-out.
+pub trait EntitlementCache: Send + Sync {
+    fn read(&self, product: &str, account: Option<&str>) -> Option<EntitlementAnswer>;
+    fn write(
+        &self,
+        product: &str,
+        account: Option<&str>,
+        answer: &EntitlementAnswer,
+    ) -> Result<(), Error>;
+}
+
+/// What the account holds now, from the service or, offline, from its last
+/// answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldEntitlements {
+    pub answer: EntitlementAnswer,
+    /// Whether the answer is a kept one.
+    pub cached: bool,
+    /// Expired, and still honored ([`ENTITLEMENT_GRACE_SECS`]).
+    pub in_grace: bool,
+    /// Expired past its grace: nothing is held.
+    pub lapsed: bool,
+}
+
+impl HeldEntitlements {
+    fn at(answer: EntitlementAnswer, cached: bool, now: i64) -> Self {
+        let expiry = answer.expires_at.as_deref().and_then(parse_rfc3339);
+        HeldEntitlements {
+            in_grace: expiry.is_some_and(|x| now > x && now < x + ENTITLEMENT_GRACE_SECS),
+            lapsed: expiry.is_some_and(|x| now >= x + ENTITLEMENT_GRACE_SECS),
+            answer,
+            cached,
+        }
+    }
+
+    /// The feature flags to honor: the answer's, or none once it lapsed.
+    pub fn held(&self) -> &[String] {
+        if self.lapsed {
+            &[]
+        } else {
+            &self.answer.features
+        }
+    }
+}
+
 /// The Meros Cloud client.
 pub struct MerosCloud {
     /// The issuer, such as the staging or production meros.co origin.
     pub base_url: String,
     transport: Arc<dyn Transport>,
     token: Arc<dyn AccessTokenSource>,
+    cache: Option<Arc<dyn EntitlementCache>>,
+    now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl MerosCloud {
@@ -178,7 +253,22 @@ impl MerosCloud {
             base_url: base_url.into(),
             transport,
             token,
+            cache: None,
+            now: Arc::new(unix_now),
         }
+    }
+
+    /// Keeps the entitlements answers, for
+    /// [`held_entitlements`](Self::held_entitlements) offline.
+    pub fn with_entitlement_cache(mut self, cache: Arc<dyn EntitlementCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Replaces the clock (unix seconds), for tests.
+    pub fn with_clock(mut self, now: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        self.now = Arc::new(now);
+        self
     }
 
     fn url(&self, path: &str, query: &[(&str, &str)]) -> String {
@@ -549,23 +639,8 @@ impl MerosCloud {
         product: &str,
         account: Option<&str>,
     ) -> Result<BTreeSet<String>, Error> {
-        let mut query = vec![("product", product)];
-        if let Some(a) = account {
-            query.push(("account_id", a));
-        }
-        let j = self
-            .send("GET", self.url("/v1/entitlements", &query), None, None)
-            .await?
-            .value();
-        Ok(j.get("features")
-            .and_then(|f| f.as_object())
-            .map(|f| {
-                f.iter()
-                    .filter(|(_, v)| v.as_bool() == Some(true))
-                    .map(|(k, _)| k.clone())
-                    .collect()
-            })
-            .unwrap_or_default())
+        let j = self.entitlements(product, account).await?;
+        Ok(enabled(&j).into_iter().collect())
     }
 
     /// The whole entitlements answer for `product`: `{product, account_id,
@@ -582,20 +657,51 @@ impl MerosCloud {
             .value())
     }
 
+    /// What the account holds for `product`: the service's answer, kept in
+    /// the [`EntitlementCache`], or the kept one when there is no connection
+    /// ([`Error::offline`]). An expired entitlement stays held for
+    /// [`ENTITLEMENT_GRACE_SECS`]. Offline with nothing kept, and for every
+    /// refusal, the error is returned.
+    pub async fn held_entitlements(
+        &self,
+        product: &str,
+        account: Option<&str>,
+    ) -> Result<HeldEntitlements, Error> {
+        let (answer, cached) = match self.entitlements(product, account).await {
+            Ok(raw) => {
+                let expires_at = raw["entitlements"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e["expires_at"].as_str())
+                    .filter_map(|t| parse_rfc3339(t).map(|u| (u, t.to_string())))
+                    .min()
+                    .map(|(_, t)| t);
+                let answer = EntitlementAnswer {
+                    account_id: raw["account_id"].clone(),
+                    features: enabled(&raw),
+                    tier: tier_of(&raw),
+                    expires_at,
+                    fetched_at: (self.now)(),
+                };
+                if let Some(c) = &self.cache {
+                    c.write(product, account, &answer)?;
+                }
+                (answer, false)
+            }
+            Err(e) if e.offline() => {
+                let kept = self.cache.as_ref().and_then(|c| c.read(product, account));
+                (kept.ok_or(e)?, true)
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(HeldEntitlements::at(answer, cached, (self.now)()))
+    }
+
     /// The account's tier for `product` (`free` or `pro`).
     pub async fn tier(&self, product: &str, account: Option<&str>) -> Result<String, Error> {
-        let mut query = vec![("product", product)];
-        if let Some(a) = account {
-            query.push(("account_id", a));
-        }
-        let j = self
-            .send("GET", self.url("/v1/entitlements", &query), None, None)
-            .await?
-            .value();
-        Ok(j.pointer("/features/tier")
-            .and_then(|v| v.as_str())
-            .unwrap_or("free")
-            .to_string())
+        let j = self.entitlements(product, account).await?;
+        Ok(tier_of(&j))
     }
 
     // Inventory: a product's device list for the account, replaced whole.
@@ -679,7 +785,7 @@ impl MerosCloud {
         fields.extend_from_slice(extra);
         let token = self.token.access_token(false).await?;
         let request =
-            crate::device::signed_form(device, &self.url(path, &[]), &fields, unix_now())?
+            crate::device::signed_form(device, &self.url(path, &[]), &fields, (self.now)())?
                 .header("Authorization", format!("Bearer {token}"))
                 .header("Accept", "application/json");
         let r = self.transport.send(request).await?;
@@ -717,6 +823,22 @@ impl MerosCloud {
         let url = self.url("/oauth/sso/ticket", &[]);
         Ok(self.send("POST", url, Some(&body), None).await?.value())
     }
+}
+
+/// The enabled flags of an entitlements answer.
+fn enabled(answer: &Value) -> Vec<String> {
+    answer["features"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v.as_bool() == Some(true))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+fn tier_of(answer: &Value) -> String {
+    let tier = answer.pointer("/features/tier").and_then(|v| v.as_str());
+    tier.unwrap_or("free").to_string()
 }
 
 /// A signed data pack as a feed serves it, before verification.
