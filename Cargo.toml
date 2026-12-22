@@ -78,6 +78,14 @@ name = "cli"
 required-features = ["cli", "fake"]
 
 [[test]]
+name = "cli_state"
+required-features = ["cli", "fake"]
+
+[[test]]
+name = "signed_requests"
+required-features = ["fake"]
+
+[[test]]
 name = "auth"
 required-features = ["fake", "loopback"]
 
