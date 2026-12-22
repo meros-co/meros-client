@@ -28,11 +28,14 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use meros_entitlement::{Item, ServerStatement, Storage, Store, StoredDevice, Validity};
 use serde_json::{Map, Value, json};
 
+pub use crate::cloud::ENTITLEMENT_GRACE_SECS;
+use crate::cloud::{EntitlementAnswer, EntitlementCache};
+use crate::device::EntitlementDevice;
 use crate::events::{Actor, Collector, Emitter, EmitterConfig, Envelope, Event, Severity, Subject};
-use crate::http::{BoxFuture, unix_now};
+use crate::http::{BoxFuture, parse_rfc3339, unix_now};
 use crate::{
     AccessTokenSource, AccountSupportApi, AuthConfig, BrowserSignInOptions, DeviceIdentity,
     DeviceSignIn, DeviceSigner, Error, FeedResponse, LicenseClient, LicenseConfig, LicenseDevice,
@@ -921,18 +924,90 @@ impl TokenStore for FileTokenStore {
 
 // ───────────────────────────── Device ─────────────────────────────
 
-/// The device key in `device.json`, made on first use, plus the statement
-/// and token files. Statements and tokens are verified against `keys`
-/// before they are stored.
+/// The state directory as an entitlement [`Store`]'s storage: `device.json`,
+/// `license.json` and `server.json`, sealed like every other file.
+struct DeviceStorage(Arc<State>);
+
+impl DeviceStorage {
+    fn write(&self, name: &str, value: &Value) -> Result<(), String> {
+        self.0.write_json(name, value).map_err(|e| e.message)
+    }
+}
+
+impl Storage for DeviceStorage {
+    fn device(&self) -> Result<StoredDevice, String> {
+        let Some(d) = self
+            .0
+            .read_json_strict("device.json")
+            .map_err(|e| e.message)?
+        else {
+            return Ok(StoredDevice::default());
+        };
+        let seed: [u8; 32] = d["seed"]
+            .as_str()
+            .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| state_error("device.json has no usable key").message)?;
+        let id = d["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| state_error("device.json has no device id").message)?;
+        Ok(StoredDevice {
+            id: Some(id.to_string()),
+            seed: Some(seed),
+        })
+    }
+
+    fn save_device(&self, id: &str, seed: &[u8; 32]) -> Result<(), String> {
+        self.write(
+            "device.json",
+            &json!({"id": id, "seed": URL_SAFE_NO_PAD.encode(seed)}),
+        )
+    }
+
+    fn new_device_id(&self, uuid: &str) -> String {
+        uuid.to_string()
+    }
+
+    fn read(&self, item: Item) -> Option<String> {
+        match item {
+            Item::Token => Some(self.0.read_json("license.json")?["token"].as_str()?.into()),
+            Item::ServerStatement => Some(self.0.read_json("server.json")?.to_string()),
+            Item::MaxTime => None,
+        }
+    }
+
+    fn write(&self, item: Item, value: &str) -> Result<(), String> {
+        match item {
+            Item::Token => self.write("license.json", &json!({"token": value})),
+            Item::ServerStatement => {
+                let v: Value = serde_json::from_str(value).map_err(|e| e.to_string())?;
+                self.write("server.json", &v)
+            }
+            // Read-only commands may not write, so the helper keeps no
+            // record of the latest time seen.
+            Item::MaxTime => Ok(()),
+        }
+    }
+
+    fn remove(&self, item: Item) {
+        match item {
+            Item::Token => self.0.remove("license.json"),
+            Item::ServerStatement => self.0.remove("server.json"),
+            Item::MaxTime => {}
+        }
+    }
+}
+
+/// The call's device: an entitlement [`Store`] over the state directory,
+/// with the keys given in the input. Statements and tokens are verified
+/// before they are stored, and again whenever they are read.
 struct FileDevice {
-    state: Arc<State>,
+    store: Arc<Store<Value>>,
+    device: EntitlementDevice<Value>,
     id: String,
-    key: SigningKey,
-    keys: Vec<(String, String)>,
+    seed: [u8; 32],
     product: String,
-    model: String,
-    name: Option<String>,
-    now: i64,
 }
 
 impl FileDevice {
@@ -943,98 +1018,67 @@ impl FileDevice {
         model: String,
         name: Option<String>,
     ) -> Result<FileDevice, Error> {
-        let (id, key) = match state.read_json_strict("device.json")? {
-            Some(d) => {
-                let id = d["id"].as_str().unwrap_or_default().to_string();
-                let seed: [u8; 32] = d["seed"]
-                    .as_str()
-                    .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or_else(|| state_error("device.json has no usable key"))?;
-                if id.is_empty() {
-                    return Err(state_error("device.json has no device id"));
-                }
-                (id, SigningKey::from_bytes(&seed))
-            }
-            None if state.read_only => {
-                return Err(Error::new(
-                    None,
-                    "not_activated",
-                    "This state directory has no device key yet.",
-                ));
-            }
-            None => {
-                let seed: [u8; 32] = rand::random();
-                let b: [u8; 16] = rand::random();
-                let id = format!(
-                    "{}-{}-{}-{}-{}",
-                    hex(&b[0..4]),
-                    hex(&b[4..6]),
-                    hex(&b[6..8]),
-                    hex(&b[8..10]),
-                    hex(&b[10..16])
-                );
-                state.write_json(
-                    "device.json",
-                    &json!({"id": id, "seed": URL_SAFE_NO_PAD.encode(seed)}),
-                )?;
-                (id, SigningKey::from_bytes(&seed))
-            }
-        };
+        if state.read_only && !state.path("device.json").exists() {
+            return Err(Error::new(
+                None,
+                "not_activated",
+                "This state directory has no device key yet.",
+            ));
+        }
+        let store = Arc::new(Store::with_keys(keys, || Value::Null));
+        store.init_with(Arc::new(DeviceStorage(state)));
+        let (id, seed) = store
+            .try_device_identity()
+            .map_err(|e| Error::new(None, "state_error", e))?;
         Ok(FileDevice {
-            state,
+            device: EntitlementDevice::shared(store.clone(), model, name),
+            store,
             id,
-            key,
-            keys,
+            seed,
             product,
-            model,
-            name,
-            now: unix_now(),
         })
     }
 
     fn pubkey(&self) -> String {
-        URL_SAFE_NO_PAD.encode(self.key.verifying_key().to_bytes())
-    }
-
-    fn key_table(&self) -> Vec<(&str, &str)> {
-        self.keys
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect()
+        meros_entitlement::public_key(&self.seed)
     }
 
     fn need_keys(&self) -> Result<(), String> {
-        if self.keys.is_empty() {
+        if self.store.keys().is_empty() {
             Err("no product keys given (input `keys`)".into())
         } else {
             Ok(())
         }
     }
 
-    /// The stored Server statement, verified, and its feature token.
-    fn server(&self) -> Option<(Value, String)> {
-        let s = self.state.read_json("server.json")?;
-        let licence = s["licence"].as_str()?;
+    fn verify_server(&self, licence: &str) -> Result<(), String> {
         verify_licence(
-            &self.key_table(),
+            &self.store.keys(),
             licence,
             &self.product,
             &self.id,
             &self.pubkey(),
         )
-        .ok()?;
-        Some((payload_of(licence)?, s["token"].as_str()?.to_string()))
+        .map(|_| ())
     }
 
-    /// The stored entitlement token, verified, and its payload.
-    fn entitlement(&self) -> Option<(Value, String)> {
-        let token = self.state.read_json("license.json")?["token"]
-            .as_str()?
-            .to_string();
-        let payload =
-            verify_entitlement(&self.key_table(), &token, &self.id, &self.pubkey()).ok()?;
-        Some((payload, token))
+    /// The stored Server statement, verified, and its feature token.
+    fn server(&self) -> Option<(Value, String)> {
+        let s = self.store.server_statement()?;
+        self.verify_server(&s.licence).ok()?;
+        Some((payload_of(&s.licence)?, s.token))
+    }
+
+    /// The stored entitlement: its token, the token's payload as it was
+    /// signed, and whether it is valid, in its grace or expired. None unless
+    /// it verifies and was issued to this device.
+    fn entitlement(&self) -> Option<(Value, String, Validity)> {
+        let (validity, p) = self.store.current()?;
+        if p.device_id != self.id || p.device_pubkey != self.pubkey() {
+            return None;
+        }
+        let token = self.store.stored_token()?;
+        Some((payload_of(&token)?, token, validity))
     }
 }
 
@@ -1048,115 +1092,99 @@ fn payload_of(token: &str) -> Option<Value> {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).ok()?).ok()
 }
 
-/// Verifies an entitlement token (Ed25519 over the exact payload bytes,
-/// signed by a key in `keys`) and that it was issued to this device.
-fn verify_entitlement(
-    keys: &[(&str, &str)],
-    token: &str,
-    device_id: &str,
-    device_pubkey: &str,
-) -> Result<Value, String> {
-    let (p, s) = token.trim().split_once('.').ok_or("malformed token")?;
-    let payload = URL_SAFE_NO_PAD
-        .decode(p)
-        .map_err(|_| "payload not base64url")?;
-    let sig = URL_SAFE_NO_PAD
-        .decode(s)
-        .map_err(|_| "signature not base64url")?;
-    let sig = Signature::from_slice(&sig).map_err(|_| "signature must be 64 bytes")?;
-    let body: Value =
-        serde_json::from_slice(&payload).map_err(|e| format!("invalid payload: {e}"))?;
-    let kid = body["kid"].as_str().unwrap_or_default();
-    let key = keys
-        .iter()
-        .find(|(k, _)| *k == kid)
-        .map(|(_, v)| *v)
-        .ok_or_else(|| format!("unknown signing key: {kid}"))?;
-    let key: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(key)
-        .ok()
-        .and_then(|k| k.try_into().ok())
-        .ok_or("product key must be 32 bytes of base64url")?;
-    VerifyingKey::from_bytes(&key)
-        .map_err(|_| "product key is not a valid Ed25519 point")?
-        .verify_strict(&payload, &sig)
-        .map_err(|_| "signature verification failed")?;
-    if body["device_id"] != device_id || body["device_pubkey"] != device_pubkey {
-        return Err("token is for another device".into());
-    }
-    Ok(body)
-}
-
 impl DeviceSigner for FileDevice {
     fn identity(&self) -> Option<DeviceIdentity> {
-        Some(DeviceIdentity {
-            id: self.id.clone(),
-            pubkey: self.pubkey(),
-        })
+        self.device.identity()
     }
 
     fn sign(&self, method: &str, path: &str, ts: i64) -> Option<String> {
-        let input = format!("{method}|{path}|{}|{ts}", self.id);
-        Some(URL_SAFE_NO_PAD.encode(self.key.sign(input.as_bytes()).to_bytes()))
+        self.device.sign(method, path, ts)
     }
 
     fn sign_message(&self, message: &str) -> Option<String> {
-        Some(URL_SAFE_NO_PAD.encode(self.key.sign(message.as_bytes()).to_bytes()))
+        self.device.sign_message(message)
     }
 }
 
 impl ServerDevice for FileDevice {
     fn apply(&self, licence: &str, token: &str) -> Result<(), String> {
         self.need_keys()?;
-        verify_licence(
-            &self.key_table(),
-            licence,
-            &self.product,
-            &self.id,
-            &self.pubkey(),
-        )?;
-        self.state
-            .write_json("server.json", &json!({"licence": licence, "token": token}))
-            .map_err(|e| e.message)
+        self.verify_server(licence)?;
+        self.store.save_server_statement(&ServerStatement {
+            licence: licence.into(),
+            token: token.into(),
+        })
     }
 
     fn clear(&self) {
-        self.state.remove("server.json");
+        self.store.clear_server_statement();
     }
 
     fn model(&self) -> String {
-        self.model.clone()
+        self.device.model()
     }
 
     fn name(&self) -> Option<String> {
-        self.name.clone()
+        self.device.name()
     }
 }
 
 impl LicenseDevice for FileDevice {
     fn apply_token(&self, token: &str) -> Result<(), String> {
         self.need_keys()?;
-        verify_entitlement(&self.key_table(), token, &self.id, &self.pubkey())?;
-        self.state
-            .write_json("license.json", &json!({"token": token}))
-            .map_err(|e| e.message)
+        self.device.apply_token(token)
     }
 
     fn clear_token(&self) {
-        self.state.remove("license.json");
+        self.device.clear_token();
     }
 
     fn has_entitlement(&self) -> bool {
         self.entitlement()
-            .is_some_and(|(p, _)| p["exp"].as_i64().is_none_or(|exp| self.now < exp))
+            .is_some_and(|(_, _, v)| v != Validity::Expired)
     }
 
     fn model(&self) -> String {
-        self.model.clone()
+        self.device.model()
     }
 
     fn name(&self) -> Option<String> {
-        self.name.clone()
+        self.device.name()
+    }
+}
+
+/// The last entitlements answers, per session, product and account.
+struct StateCache {
+    state: Arc<State>,
+    session: String,
+}
+
+impl StateCache {
+    fn name(&self, product: &str, account: Option<&str>) -> String {
+        format!(
+            "cache/{}-entitlements-{}-{}.json",
+            self.session,
+            file_safe(product),
+            file_safe(account.unwrap_or("default"))
+        )
+    }
+}
+
+impl EntitlementCache for StateCache {
+    fn read(&self, product: &str, account: Option<&str>) -> Option<EntitlementAnswer> {
+        let v = self.state.read_json(&self.name(product, account))?;
+        serde_json::from_value(v).ok()
+    }
+
+    fn write(
+        &self,
+        product: &str,
+        account: Option<&str>,
+        answer: &EntitlementAnswer,
+    ) -> Result<(), Error> {
+        create_private_dir(&self.state.path("cache")).map_err(state_error)?;
+        let v = serde_json::to_value(answer).map_err(state_error)?;
+        self.state.write_json(&self.name(product, account), &v)
     }
 }
 
@@ -2281,7 +2309,7 @@ impl Ctx {
                 let device_id = self.opt("device_id").unwrap_or_else(|| device.id.clone());
                 let pubkey = self.opt("device_pubkey").unwrap_or_else(|| device.pubkey());
                 verify_licence(
-                    &device.key_table(),
+                    &device.store.keys(),
                     &statement,
                     &self.req("product")?,
                     &device_id,
@@ -2304,7 +2332,7 @@ impl Ctx {
             other => other?,
         };
         let entitled = |device: &FileDevice| -> Result<Value, Error> {
-            let (payload, token) = device.entitlement().ok_or_else(|| {
+            let (payload, token, _) = device.entitlement().ok_or_else(|| {
                 Error::new(None, "verify_failed", "The stored token doesn't verify.")
             })?;
             Ok(json!({"entitlement": payload, "token": token}))
@@ -2323,7 +2351,7 @@ impl Ctx {
             "renew" => {
                 let renewed = client.renew(self.object("device_info")?).await;
                 let mut out = json!({"renewed": renewed});
-                if let Some((payload, token)) = device.entitlement() {
+                if let Some((payload, token, _)) = device.entitlement() {
                     out["entitlement"] = payload;
                     out["token"] = json!(token);
                 }
@@ -2334,10 +2362,14 @@ impl Ctx {
                 Ok(json!({}))
             }
             "status" => Ok(match device.entitlement() {
-                Some((payload, token)) => {
-                    let valid = payload["exp"].as_i64().is_none_or(|exp| unix_now() < exp);
-                    json!({"active": true, "valid": valid, "entitlement": payload, "token": token})
-                }
+                Some((payload, token, validity)) => json!({
+                    "active": true,
+                    "valid": validity == Validity::Valid,
+                    "in_grace": validity == Validity::Grace,
+                    "validity": validity.as_str(),
+                    "entitlement": payload,
+                    "token": token,
+                }),
                 None => json!({"active": false}),
             }),
             "offline_request" => Ok(json!({
@@ -2413,65 +2445,19 @@ impl Ctx {
             })).collect::<Vec<_>>()}),
             ),
             "entitlements" => {
-                let product = self.req("product")?;
-                let state = self.state()?;
-                let cache = format!(
-                    "cache/{}-entitlements-{}-{}.json",
-                    self.session()?,
-                    file_safe(&product),
-                    file_safe(account.unwrap_or("default"))
-                );
-                let (answer, cached) = match cloud.entitlements(&product, account).await {
-                    Ok(raw) => {
-                        let features: Vec<String> = raw["features"]
-                            .as_object()
-                            .map(|f| {
-                                f.iter()
-                                    .filter(|(_, v)| v.as_bool() == Some(true))
-                                    .map(|(k, _)| k.clone())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        // The soonest expiry across the product's entitlements.
-                        let expires_at = raw["entitlements"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|e| e["expires_at"].as_str())
-                            .filter_map(|t| parse_rfc3339(t).map(|u| (u, t.to_string())))
-                            .min()
-                            .map(|(_, t)| t);
-                        let answer = json!({
-                            "account_id": raw["account_id"],
-                            "features": features,
-                            "tier": raw.pointer("/features/tier").and_then(|t| t.as_str()).unwrap_or("free"),
-                            "expires_at": expires_at,
-                            "fetched_at": unix_now(),
-                        });
-                        create_private_dir(&state.path("cache")).map_err(state_error)?;
-                        state.write_json(&cache, &answer)?;
-                        (answer, false)
-                    }
-                    // Offline, the last answer stands, within its grace.
-                    Err(e) if e.offline() => match state.read_json(&cache) {
-                        Some(answer) => (answer, true),
-                        None => return Err(e),
-                    },
-                    Err(e) => return Err(e),
+                let cache = StateCache {
+                    state: self.state()?,
+                    session: self.session()?,
                 };
-                let now = unix_now();
-                let expiry = answer["expires_at"].as_str().and_then(parse_rfc3339);
-                let in_grace = expiry.is_some_and(|x| now > x && now < x + ENTITLEMENT_GRACE_SECS);
-                let lapsed = expiry.is_some_and(|x| now >= x + ENTITLEMENT_GRACE_SECS);
-                let mut out = answer.clone();
-                out["held"] = if lapsed {
-                    json!([])
-                } else {
-                    answer["features"].clone()
-                };
-                out["in_grace"] = json!(in_grace);
-                out["lapsed"] = json!(lapsed);
-                out["cached"] = json!(cached);
+                let held = cloud
+                    .with_entitlement_cache(Arc::new(cache))
+                    .held_entitlements(&self.req("product")?, account)
+                    .await?;
+                let mut out = serde_json::to_value(&held.answer).map_err(state_error)?;
+                out["held"] = json!(held.held());
+                out["in_grace"] = json!(held.in_grace);
+                out["lapsed"] = json!(held.lapsed);
+                out["cached"] = json!(held.cached);
                 Ok(out)
             }
             "inventory.get" => cloud.inventory(&self.req("product")?, account).await,
@@ -2779,12 +2765,20 @@ impl Ctx {
             "device" => {
                 let device = self.device()?;
                 let base = self.device_base()?;
-                Api::Device(SupportApi::new(
+                let dropped = device.clone();
+                let api = SupportApi::new(
                     base,
                     self.opt("app_version").unwrap_or_default(),
                     self.transport.clone(),
                     device,
-                ))
+                );
+                // Like the license commands: a device the service doesn't
+                // know holds no license of it.
+                Api::Device(api.on_device_rejected(move |code| {
+                    if code == "unknown_device" {
+                        dropped.clear_token();
+                    }
+                }))
             }
             "account" => {
                 let auth: Arc<dyn AccessTokenSource> = self.signed_in().await?;
@@ -2950,41 +2944,6 @@ impl Ctx {
     }
 }
 
-/// How long a cached entitlement is honored offline after it expires.
-pub const ENTITLEMENT_GRACE_SECS: i64 = 30 * 86_400;
-
-/// Unix seconds of an RFC 3339 time (`2026-10-30T12:00:00Z`, fractions and
-/// offsets allowed).
-fn parse_rfc3339(t: &str) -> Option<i64> {
-    let b = t.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
-        return None;
-    }
-    let n = |r: std::ops::Range<usize>| t.get(r)?.parse::<i64>().ok();
-    let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
-    let (h, mi, s) = (n(11..13)?, n(14..16)?, n(17..19)?);
-    let mut rest = &t[19..];
-    if let Some(r) = rest.strip_prefix('.') {
-        rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
-    }
-    let offset = match rest {
-        "Z" | "z" | "" => 0,
-        o if o.len() == 6 && (o.starts_with('+') || o.starts_with('-')) => {
-            let sign = if o.starts_with('-') { -1 } else { 1 };
-            sign * (o[1..3].parse::<i64>().ok()? * 3600 + o[4..6].parse::<i64>().ok()? * 60)
-        }
-        _ => return None,
-    };
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let y = if mo <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + h * 3600 + mi * 60 + s - offset)
-}
-
 /// `s` as a file-name part: anything but letters, digits, `.`, `_` and `-`
 /// becomes `_`.
 /// Where `instance.members` keeps the last good members statement.
@@ -3060,7 +3019,7 @@ fn message_line(m: crate::ChannelMessage, state: &State) -> Result<Value, Error>
 /// state directory's lock.
 struct MemSigner {
     id: String,
-    key: Option<SigningKey>,
+    seed: Option<[u8; 32]>,
 }
 
 impl MemSigner {
@@ -3068,7 +3027,7 @@ impl MemSigner {
     fn none() -> MemSigner {
         MemSigner {
             id: String::new(),
-            key: None,
+            seed: None,
         }
     }
 }
@@ -3077,17 +3036,22 @@ impl DeviceSigner for MemSigner {
     fn identity(&self) -> Option<DeviceIdentity> {
         Some(DeviceIdentity {
             id: self.id.clone(),
-            pubkey: URL_SAFE_NO_PAD.encode(self.key.as_ref()?.verifying_key().to_bytes()),
+            pubkey: meros_entitlement::public_key(self.seed.as_ref()?),
         })
     }
 
     fn sign(&self, method: &str, path: &str, ts: i64) -> Option<String> {
-        let input = format!("{method}|{path}|{}|{ts}", self.id);
-        Some(URL_SAFE_NO_PAD.encode(self.key.as_ref()?.sign(input.as_bytes()).to_bytes()))
+        let seed = self.seed.as_ref()?;
+        Some(meros_entitlement::sign_request(
+            seed, method, path, &self.id, ts,
+        ))
     }
 
     fn sign_message(&self, message: &str) -> Option<String> {
-        Some(URL_SAFE_NO_PAD.encode(self.key.as_ref()?.sign(message.as_bytes()).to_bytes()))
+        Some(meros_entitlement::sign_message(
+            self.seed.as_ref()?,
+            message,
+        ))
     }
 }
 
@@ -3350,7 +3314,7 @@ async fn channel_stream(
         let device = ctx.device()?;
         let signer = MemSigner {
             id: device.id.clone(),
-            key: Some(device.key.clone()),
+            seed: Some(device.seed),
         };
         let version = ctx
             .state()?

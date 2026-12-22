@@ -15,6 +15,7 @@ use meros_client::fake::{
     ENTITLEMENT_KID, FakeMeros, PERSONAL, SERVER_KID, entitlement_keys, server_keys,
 };
 use meros_client::{BoxFuture, Error, HttpRequest, HttpResponse, Transport};
+use meros_entitlement::testing::TestKey;
 use serde_json::{Value, json};
 
 struct Env {
@@ -234,4 +235,146 @@ async fn an_existing_entitlement_cache_answers_offline() {
             "fetched_at": 1_577_000_000, "cached": true, "in_grace": false, "lapsed": true,
         })
     );
+}
+
+/// A license token for the env's device, signed with a key of the test's own.
+struct Signer(TestKey);
+
+impl Signer {
+    fn new() -> Signer {
+        Signer(TestKey::new("test-key", [31; 32]))
+    }
+
+    async fn token(&self, env: &Env, exp: i64, v: i64) -> String {
+        let me = env.ok("device.identity", json!({})).await;
+        self.0.token(
+            &json!({
+                "v": v, "kid": "test-key", "jti": "j", "account_id": "a",
+                "account_type": "person", "account_name": "Pat", "seat_id": 1,
+                "device_id": me["device_id"], "device_pubkey": me["pubkey"],
+                "iat": 1, "exp": exp, "features": {"tier": "pro"}, "extra": "kept",
+            })
+            .to_string(),
+        )
+    }
+
+    fn keys(&self) -> Value {
+        json!({"test-key": self.0.public_key(), ENTITLEMENT_KID: entitlement_keys()[0].1})
+    }
+}
+
+const DAY: i64 = 86_400;
+
+#[tokio::test]
+async fn a_license_has_fourteen_days_of_grace() {
+    let env = Env::new();
+    let signer = Signer::new();
+    let now = meros_client::http::unix_now();
+    for (exp, valid, in_grace, validity) in [
+        (now + DAY, true, false, "valid"),
+        (now - DAY, false, true, "grace"),
+        (now - 13 * DAY, false, true, "grace"),
+        (now - 15 * DAY, false, false, "expired"),
+    ] {
+        let token = signer.token(&env, exp, 1).await;
+        std::fs::write(
+            env.file("license.json"),
+            json!({"token": token}).to_string(),
+        )
+        .unwrap();
+        let s = env
+            .ok("license.status", json!({"keys": signer.keys()}))
+            .await;
+        assert_eq!(
+            (&s["active"], &s["valid"], &s["in_grace"], &s["validity"]),
+            (
+                &json!(true),
+                &json!(valid),
+                &json!(in_grace),
+                &json!(validity)
+            )
+        );
+        assert_eq!(
+            (&s["entitlement"]["extra"], &s["token"]),
+            (&json!("kept"), &json!(token))
+        );
+    }
+}
+
+/// A license in its grace is still held, so signing in adopts it; an expired
+/// one isn't.
+#[tokio::test]
+async fn signing_in_adopts_a_license_in_its_grace() {
+    let env = Env::new();
+    let signer = Signer::new();
+    let now = meros_client::http::unix_now();
+    let start = env.ok("signin.start", json!({})).await;
+    env.fake
+        .approve_device(start["user_code"].as_str().unwrap());
+    env.ok("signin.poll", json!({})).await;
+    env.fake.state().free_seats = 1;
+    for (exp, result) in [(now - 15 * DAY, "not_licensed"), (now - DAY, "claimed")] {
+        let token = signer.token(&env, exp, 1).await;
+        std::fs::write(
+            env.file("license.json"),
+            json!({"token": token}).to_string(),
+        )
+        .unwrap();
+        let r = env
+            .ok("license.adopt", json!({"keys": signer.keys()}))
+            .await;
+        assert_eq!(r["result"], result);
+    }
+}
+
+#[tokio::test]
+async fn an_expired_or_unknown_license_is_not_imported() {
+    let env = Env::new();
+    let signer = Signer::new();
+    let now = meros_client::http::unix_now();
+    for (exp, v, why) in [
+        (
+            now - 15 * DAY,
+            1,
+            "Token rejected: token is already expired",
+        ),
+        (now + DAY, 2, "Token rejected: unsupported token version: 2"),
+    ] {
+        let blob = signer.token(&env, exp, v).await;
+        let o = env
+            .run(
+                "license.offline_import",
+                json!({"keys": signer.keys(), "blob": blob}),
+            )
+            .await;
+        assert_eq!(
+            (&o.output["error"]["code"], &o.output["error"]["message"]),
+            (&json!("token_rejected"), &json!(why))
+        );
+        assert!(!env.file("license.json").exists());
+    }
+    let blob = signer.token(&env, now + DAY, 1).await;
+    env.ok(
+        "license.offline_import",
+        json!({"keys": signer.keys(), "blob": blob}),
+    )
+    .await;
+}
+
+/// `unknown_device` from support means the same as from licensing.
+#[tokio::test]
+async fn support_from_an_unknown_device_drops_the_license() {
+    let env = Env::new();
+    let signer = Signer::new();
+    let token = signer
+        .token(&env, meros_client::http::unix_now() + DAY, 1)
+        .await;
+    std::fs::write(
+        env.file("license.json"),
+        json!({"token": token}).to_string(),
+    )
+    .unwrap();
+    let o = env.run("support.list", json!({})).await;
+    assert_eq!(o.output["error"]["code"], "unknown_device");
+    assert!(!env.file("license.json").exists());
 }

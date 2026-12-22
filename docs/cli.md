@@ -716,14 +716,26 @@ For apps that activate per device with a key or an account.
 | `license.activate` | `license_key`, `device_name?` | `{entitlement, token}` (the verified token payload and the token) |
 | `license.renew` | `device_info?` | `{renewed, entitlement?, token?}`. Quiet on failure: grace covers outages |
 | `license.release` | | `{}` |
-| `license.status` | | `{active: false}` or `{active: true, valid, entitlement, token}`, where `valid` is false once `exp` has passed. Read-only |
+| `license.status` | | `{active: false}` or `{active: true, valid, in_grace, validity, entitlement, token}` (below). Read-only |
 | `license.offline_request` | `license_key`, `device_name?` | `{blob}`, to paste into the offline activation page |
-| `license.offline_import` | `blob` (the token from that page) | `{entitlement, token}` |
+| `license.offline_import` | `blob` (the token from that page) | `{entitlement, token}`. An expired license, or one of a version the helper doesn't know, is refused with `token_rejected` |
 | `license.manage_url` | | `{url}`, the license management page for this device |
 | `license.claim` | `device_name?` | Claims a seat on the signed-in user's account: `{entitlement, token}` |
 | `license.adopt` | `device_name?` | After sign-in: `{result}` `claimed`, `kept_current` or `not_licensed` |
 | `license.seats` | | `{seats: [{seat_id, device_id, name, model, activated_at, last_seen_at, account_id, account_name, account_type, can_release}]}` |
 | `license.release_seat` | `seat_id` | `{}` |
+
+A license stays good for 14 days after its `exp`, so a missed renewal stops
+nothing:
+
+- `valid` is true until `exp`.
+- `in_grace` is true for the 14 days after it. Keep the license's features
+  on, and keep renewing.
+- `validity` is the same in one word: `valid`, `grace` or `expired`.
+
+When meros.co answers `unknown_device` to a license command, or to a support
+command signed by the device, the stored license is dropped: it isn't one
+the service knows.
 
 ## Meros Cloud
 
@@ -917,7 +929,7 @@ real binary without writing its own fake.
 | Password sign-in | Refused until `credentials` is set; `totp` turns on two-factor |
 | Device sign-in | 10-minute codes, a 5-second interval; approve with `fake.approve_device` |
 | Tokens | Access tokens last an hour; refresh tokens rotate and work once |
-| Entitlement tokens and Server statements | Signed with the keys in `fake.keys` |
+| Entitlement tokens and Server statements | Signed with the keys in `fake.keys`. Entitlement tokens carry real time (or the clock, once it is moved past the present), since devices refuse an expired one |
 | Everything else | Empty: no license keys, features, packs or documents |
 
 ### Controls

@@ -119,14 +119,14 @@ pub trait LicenseDevice: DeviceSigner {
 /// keeps its id, key and seat.
 ///
 /// [`Store`]: meros_entitlement::Store
-#[cfg(feature = "entitlement")]
+#[cfg(any(feature = "entitlement", feature = "cli"))]
 pub struct EntitlementDevice<F: 'static> {
     store: Held<F>,
     model: String,
     name: Option<String>,
 }
 
-#[cfg(feature = "entitlement")]
+#[cfg(any(feature = "entitlement", feature = "cli"))]
 impl<F> EntitlementDevice<F>
 where
     F: serde::de::DeserializeOwned + Clone + 'static,
@@ -159,13 +159,13 @@ where
 }
 
 /// A Store that lives as long as the app, or as long as its holders.
-#[cfg(feature = "entitlement")]
+#[cfg(any(feature = "entitlement", feature = "cli"))]
 enum Held<F: 'static> {
     Static(&'static meros_entitlement::Store<F>),
     Shared(std::sync::Arc<meros_entitlement::Store<F>>),
 }
 
-#[cfg(feature = "entitlement")]
+#[cfg(any(feature = "entitlement", feature = "cli"))]
 impl<F> std::ops::Deref for Held<F> {
     type Target = meros_entitlement::Store<F>;
     fn deref(&self) -> &Self::Target {
@@ -176,7 +176,7 @@ impl<F> std::ops::Deref for Held<F> {
     }
 }
 
-#[cfg(feature = "entitlement")]
+#[cfg(any(feature = "entitlement", feature = "cli"))]
 impl<F> DeviceSigner for EntitlementDevice<F>
 where
     F: serde::de::DeserializeOwned + Clone + 'static,
@@ -200,7 +200,7 @@ where
     }
 }
 
-#[cfg(feature = "entitlement")]
+#[cfg(any(feature = "entitlement", feature = "cli"))]
 impl<F> LicenseDevice for EntitlementDevice<F>
 where
     F: serde::de::DeserializeOwned + Clone + 'static,

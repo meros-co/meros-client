@@ -456,6 +456,10 @@ impl FakeState {
             .iter()
             .map(|f| (f.clone(), json!(true)))
             .collect();
+        // Entitlement tokens carry real time, like the id_tokens, since
+        // devices refuse an expired one by their own clocks. A clock moved
+        // past the present is followed.
+        let now = self.clock.max(unix_now());
         let payload = json!({
             "v": 1,
             "kid": ENTITLEMENT_KID,
@@ -466,8 +470,8 @@ impl FakeState {
             "seat_id": seat["seat_id"],
             "device_id": device_id,
             "device_pubkey": self.devices.get(device_id).cloned().unwrap_or_default(),
-            "iat": self.clock,
-            "exp": self.clock + ENTITLEMENT_LIFETIME,
+            "iat": now,
+            "exp": now + ENTITLEMENT_LIFETIME,
             "features": features,
         });
         mint(&ENTITLEMENT_SEED, &payload.to_string())
