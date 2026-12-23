@@ -7,13 +7,16 @@
 //! normal. Every event goes to a capped local NDJSON log (one previous
 //! generation kept) that exports as is. Collectors get batches of at most
 //! 500 through `POST {collector}/v1/events`; the Meros Cloud collector takes
-//! the user's token with `events:write`.
+//! the user's token with `events:write`. A batch waits out what passes (no
+//! network, `429`, `5xx`, a token to renew), longer each time; one the
+//! collector refuses for good is dropped, so it can't hold up the rest.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -33,6 +36,10 @@ const PENDING_CAP: usize = 10_000;
 /// lost); attributes over 16 KiB keep as many keys as fit.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 pub const MAX_ATTRS_BYTES: usize = 16 * 1024;
+/// How long to wait after a delivery failed: doubling from the first to the
+/// last, unless the collector names a longer time.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_LAST: Duration = Duration::from_secs(5 * 60);
 /// The local log's size before it rolls over to its previous generation.
 const LOG_CAP: u64 = 10 * 1024 * 1024;
 
@@ -192,8 +199,17 @@ pub struct FlushReport {
     pub accepted: u64,
     pub duplicates: u64,
     pub rejected: u64,
-    /// Collectors that didn't take the batch; it stays queued.
+    /// Collectors that didn't take the batch. It stays queued, unless
+    /// [`refused`](Self::refused) counts it.
     pub failed: usize,
+    /// Events dropped because a collector refused their batch for good: a
+    /// `4xx` other than `401`, `408` and `429`.
+    pub refused: usize,
+    /// When events stay queued because a delivery failed, how long to wait
+    /// before the next [`flush`](Emitter::flush): 5 seconds, doubling to 5
+    /// minutes while deliveries fail, or the collector's `Retry-After` if
+    /// that is longer. [`spawn`](Emitter::spawn) waits it out by itself.
+    pub wait: Option<Duration>,
     /// Why the last collector that failed didn't take it: offline
     /// (`network`) or its refusal, such as `insufficient_scope`.
     pub error: Option<Error>,
@@ -208,6 +224,25 @@ struct Inner {
     pending: VecDeque<Envelope>,
     dropped: u64,
     collectors: Vec<Collector>,
+    /// The growing delay, None after a delivery; and when it is over.
+    backoff: Option<Duration>,
+    held_until: Option<Instant>,
+}
+
+/// Why a collector didn't take a batch.
+struct Undelivered {
+    error: Error,
+    /// The collector answered that it never will.
+    for_good: bool,
+}
+
+impl From<Error> for Undelivered {
+    fn from(error: Error) -> Undelivered {
+        Undelivered {
+            error,
+            for_good: false,
+        }
+    }
 }
 
 /// Emits events. Cloning shares it.
@@ -252,6 +287,8 @@ impl Emitter {
                 pending: VecDeque::new(),
                 dropped: 0,
                 collectors,
+                backoff: None,
+                held_until: None,
             })),
             transport,
             flushing: Arc::new(tokio::sync::Mutex::new(())),
@@ -324,7 +361,8 @@ impl Emitter {
     }
 
     /// Changes where events go (and the site they say they come from).
-    /// With no collectors, nothing is queued.
+    /// With no collectors, nothing is queued. Any wait after a failed
+    /// delivery is over.
     pub fn configure(&self, site: Option<String>, collectors: Vec<Collector>) {
         let mut inner = self.inner.lock().unwrap();
         inner.source.site = site;
@@ -332,6 +370,8 @@ impl Emitter {
             inner.pending.clear();
         }
         inner.collectors = collectors;
+        inner.backoff = None;
+        inner.held_until = None;
     }
 
     /// The local log, previous generation first, as newline-delimited JSON.
@@ -376,10 +416,14 @@ impl Emitter {
     }
 
     /// Delivers what's waiting to every collector, a batch at a time, until
-    /// the queue is empty or a collector doesn't take a batch (that batch
-    /// stays queued for next time). Inside a 202, rejected and duplicate
-    /// events are final; any other answer resends the whole batch later. A
-    /// `413 batch_too_large` splits the batch to the collector's `max`.
+    /// the queue is empty or a collector doesn't take a batch. Inside a 202,
+    /// rejected and duplicate events are final. A `413` splits the batch, to
+    /// the collector's `max` if it names one. With no response, `401`, `408`,
+    /// `429` or `5xx`, the whole batch stays queued for next time; any other
+    /// `4xx` would refuse it again, so it is dropped and counted as lost.
+    ///
+    /// It always tries, also before the last report's
+    /// [`wait`](FlushReport::wait) is over: that is the caller's to keep.
     pub async fn flush(&self) -> FlushReport {
         let _one = self.flushing.lock().await;
         let mut report = FlushReport::default();
@@ -393,13 +437,8 @@ impl Emitter {
                 if inner.dropped > 0 {
                     // Loss is reported, so a collector knows a gap is real.
                     let count = std::mem::take(&mut inner.dropped);
-                    let product = inner.source.product.clone();
                     drop(inner);
-                    self.emit(
-                        Event::new(&format!("{product}.events.dropped"), Severity::Warning)
-                            .by("system", None, None)
-                            .attr("count", count),
-                    );
+                    self.report_loss(count);
                     inner = self.inner.lock().unwrap();
                 }
                 let n = inner.pending.len().min(limit);
@@ -407,6 +446,8 @@ impl Emitter {
                 (inner.collectors.clone(), batch)
             };
             let mut all_took = true;
+            let mut keep = false;
+            let mut asked: Option<Duration> = None;
             for collector in &collectors {
                 match self.deliver(collector, &batch).await {
                     Ok((a, d, r)) => {
@@ -414,38 +455,72 @@ impl Emitter {
                         report.duplicates += d;
                         report.rejected += r;
                     }
-                    Err(e) if e.code == "batch_too_large" && batch.len() > 1 => {
-                        limit = e.max.unwrap_or(batch.len() / 2).clamp(1, batch.len() - 1);
+                    Err(u) if too_large(&u.error) && batch.len() > 1 => {
+                        let max = u.error.max.unwrap_or(batch.len() / 2);
+                        limit = max.clamp(1, batch.len() - 1);
                         all_took = false;
                         break;
                     }
-                    Err(e) => {
+                    Err(u) => {
                         report.failed += 1;
-                        report.error = Some(e);
+                        keep |= !u.for_good;
+                        asked = asked.max(u.error.retry_after.map(Duration::from_secs));
+                        report.error = Some(u.error);
                         all_took = false;
                     }
                 }
             }
-            if !all_took {
-                if report.failed > 0 {
-                    return report;
-                }
+            if !all_took && report.failed == 0 {
                 continue; // resend smaller
             }
             let mut inner = self.inner.lock().unwrap();
+            if keep {
+                let grown = inner
+                    .backoff
+                    .map_or(RETRY_FIRST, |b| (b * 2).min(RETRY_LAST));
+                let wait = asked.map_or(grown, |a| a.max(grown));
+                inner.backoff = Some(grown);
+                inner.held_until = Instant::now().checked_add(wait);
+                report.wait = Some(wait);
+                return report;
+            }
+            inner.backoff = None;
+            inner.held_until = None;
             // Only what was sent: new events may have arrived meanwhile.
             let sent: std::collections::HashSet<&str> =
                 batch.iter().map(|e| e.id.as_str()).collect();
             inner.pending.retain(|e| !sent.contains(e.id.as_str()));
+            if !all_took {
+                // The next delivery reports the loss. A refused report isn't
+                // one itself, or it would be reported forever.
+                let report_kind = loss_kind(&inner.source.product);
+                drop(inner);
+                let lost = batch.iter().filter(|e| e.kind != report_kind).count();
+                if lost > 0 {
+                    self.report_loss(lost as u64);
+                }
+                report.refused = batch.len();
+                return report;
+            }
             report.delivered += batch.len();
         }
+    }
+
+    /// Queues the event that says how many were lost.
+    fn report_loss(&self, count: u64) {
+        let kind = loss_kind(&self.inner.lock().unwrap().source.product);
+        self.emit(
+            Event::new(&kind, Severity::Warning)
+                .by("system", None, None)
+                .attr("count", count),
+        );
     }
 
     async fn deliver(
         &self,
         collector: &Collector,
         batch: &[Envelope],
-    ) -> Result<(u64, u64, u64), Error> {
+    ) -> Result<(u64, u64, u64), Undelivered> {
         let url = format!("{}/v1/events", collector.url.trim_end_matches('/'));
         let r = send_as_user(
             self.transport.as_ref(),
@@ -455,7 +530,12 @@ impl Emitter {
         )
         .await?;
         if !r.ok() {
-            return Err(Error::from_response(&r));
+            // Only the collector's own answer refuses a batch for good; a
+            // refused token renewal, above, is about the session.
+            return Err(Undelivered {
+                error: Error::from_response(&r),
+                for_good: (400..500).contains(&r.status) && ![401, 408, 429].contains(&r.status),
+            });
         }
         let j = r.value();
         let n = |k: &str| j.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
@@ -473,25 +553,38 @@ impl Emitter {
             {
                 let mut e = Error::new(Some(r.status), "batch_too_large", "Batch too large.");
                 e.max = Some(BATCH);
-                return Err(e);
+                return Err(e.into());
             }
         }
         Ok((n("accepted"), n("duplicates"), n("rejected")))
     }
 
     /// Delivers every `every` (plus up to a quarter of jitter) on the current
-    /// Tokio runtime, until the returned handle is aborted.
+    /// Tokio runtime, until the returned handle is aborted. After a failed
+    /// delivery it lets the report's [`wait`](FlushReport::wait) pass first.
     #[cfg(feature = "events-runtime")]
-    pub fn spawn(&self, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
+    pub fn spawn(&self, every: Duration) -> tokio::task::JoinHandle<()> {
         let emitter = self.clone();
         tokio::spawn(async move {
             loop {
                 let jitter = every.mul_f64(rand::random::<f64>() * 0.25);
                 tokio::time::sleep(every + jitter).await;
-                emitter.flush().await;
+                let held = emitter.inner.lock().unwrap().held_until;
+                if held.is_none_or(|t| Instant::now() >= t) {
+                    emitter.flush().await;
+                }
             }
         })
     }
+}
+
+fn loss_kind(product: &str) -> String {
+    format!("{product}.events.dropped")
+}
+
+/// A `413`, from the collector or a proxy before it that names no code.
+fn too_large(e: &Error) -> bool {
+    e.code == "batch_too_large" || e.status == Some(413)
 }
 
 impl Inner {

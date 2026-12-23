@@ -10,7 +10,7 @@
 //! no free seats, a claim refusal, expired access tokens, a full file quota,
 //! damaged uploads, a revoked seat.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use base64::Engine;
@@ -169,6 +169,9 @@ pub struct FakeState {
     pub events: Vec<Value>,
     /// The batch cap event ingest enforces.
     pub event_batch_cap: usize,
+    /// Answers of the event collector before it works again, oldest first:
+    /// `(status, code, Retry-After seconds)`; an empty code sends no body.
+    pub event_refusals: VecDeque<(u16, String, Option<u64>)>,
     /// Every request, in order.
     #[serde(skip)]
     pub requests: Vec<HttpRequest>,
@@ -329,6 +332,7 @@ impl Default for FakeState {
             open_ticket_cap: 10,
             events: Vec::new(),
             event_batch_cap: 500,
+            event_refusals: VecDeque::new(),
             requests: Vec::new(),
             clock: 1_792_238_400, // 2026-10-17 12:00 UTC
             discovery: true,
@@ -2458,6 +2462,16 @@ fn files(
 }
 
 fn ingest(st: &mut FakeState, body: &Value) -> HttpResponse {
+    if let Some((status, code, after)) = st.event_refusals.pop_front() {
+        let mut r = match code.as_str() {
+            "" => HttpResponse::new(status, Vec::new()),
+            code => err(status, code),
+        };
+        if let Some(s) = after {
+            r.headers.push(("Retry-After".into(), s.to_string()));
+        }
+        return r;
+    }
     let events: Vec<Value> = match body {
         Value::Array(a) => a.clone(),
         Value::Object(_) => vec![body.clone()],

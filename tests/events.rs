@@ -1,6 +1,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::*;
 use meros_client::fake::FakeMeros;
@@ -189,4 +190,164 @@ async fn an_unreachable_collector_keeps_events_and_a_smaller_cap_splits_batches(
     );
     // Events keep the site they were emitted with.
     assert_eq!(fake.state().events[0]["source"]["site"], "hall");
+}
+
+/// An emitter to the cloud collector, signed in.
+async fn to_cloud(fake: &Arc<FakeMeros>, dir: &std::path::Path) -> Emitter {
+    let a = signed_in(fake).await;
+    let cloud = Collector {
+        url: ISSUER.into(),
+        token: Some(a),
+    };
+    Emitter::open(config(dir), vec![cloud], fake.clone()).unwrap()
+}
+
+fn emit(emitter: &Emitter, n: usize) {
+    for _ in 0..n {
+        emitter.emit(Event::new("example-app.device.lost", Severity::Warning));
+    }
+}
+
+fn answers(fake: &FakeMeros, all: &[(u16, &str, Option<u64>)]) {
+    fake.state().event_refusals = all
+        .iter()
+        .map(|(status, code, after)| (*status, code.to_string(), *after))
+        .collect();
+}
+
+#[tokio::test]
+async fn a_failing_delivery_waits_longer_each_time_and_at_least_what_it_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeMeros::new();
+    let emitter = to_cloud(&fake, dir.path()).await;
+    emit(&emitter, 3);
+    let seconds = [5, 10, 20, 40, 80, 160, 300, 300];
+    answers(&fake, &[(503, "", None); 8]);
+    for expected in seconds {
+        let r = emitter.flush().await;
+        assert_eq!(r.wait, Some(Duration::from_secs(expected)));
+        assert_eq!((r.failed, r.refused, emitter.pending()), (1, 0, 3));
+    }
+    // A delivery starts it over; then the longer of the two counts.
+    assert_eq!(emitter.flush().await.wait, None);
+    emit(&emitter, 1);
+    answers(
+        &fake,
+        &[
+            (429, "rate_limited", Some(90)),
+            (429, "rate_limited", Some(1)),
+            (408, "", None),
+        ],
+    );
+    for expected in [90, 10, 20] {
+        let r = emitter.flush().await;
+        assert_eq!(r.wait, Some(Duration::from_secs(expected)));
+    }
+    assert_eq!(emitter.flush().await.delivered, 1);
+}
+
+#[tokio::test]
+async fn a_batch_refused_for_good_makes_way_and_is_reported_once() {
+    for status in [400, 403, 404, 422] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeMeros::new();
+        let emitter = to_cloud(&fake, dir.path()).await;
+        emit(&emitter, 501);
+        answers(&fake, &[(status, "nope", None)]);
+        let r = emitter.flush().await;
+        assert_eq!((r.delivered, r.failed, r.refused), (0, 1, 500), "{status}");
+        assert_eq!(r.wait, None, "nothing to wait for");
+        assert_eq!(r.error.unwrap().code, "nope");
+        // The one behind it, and the report.
+        assert_eq!(emitter.pending(), 2);
+        assert_eq!(emitter.flush().await.delivered, 2);
+        let last = fake.state().events[1].clone();
+        assert_eq!(last["type"], "example-app.events.dropped");
+        assert_eq!(last["attrs"]["count"], 500);
+        conforms(&last);
+    }
+
+    // A collector that refuses everything isn't asked forever.
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeMeros::new();
+    let emitter = to_cloud(&fake, dir.path()).await;
+    emit(&emitter, 1);
+    answers(&fake, &[(403, "nope", None); 9]);
+    for _ in 0..4 {
+        emitter.flush().await;
+    }
+    assert_eq!(emitter.pending(), 0);
+    assert_eq!(fake.requests_to("/v1/events").len(), 2);
+}
+
+#[tokio::test]
+async fn a_session_that_ended_keeps_the_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeMeros::new();
+    let emitter = to_cloud(&fake, dir.path()).await;
+    emit(&emitter, 4);
+    // The renewal is refused with a 400; that isn't the collector's answer.
+    fake.state().revoke_session();
+    let r = emitter.flush().await;
+    assert_eq!((r.failed, r.refused, emitter.pending()), (1, 0, 4));
+    assert!(r.wait.is_some());
+}
+
+#[tokio::test]
+async fn one_collectors_refusal_doesnt_drop_what_another_still_wants() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeMeros::new();
+    let a = signed_in(&fake).await;
+    let cloud = Collector {
+        url: ISSUER.into(),
+        token: Some(a),
+    };
+    let emitter =
+        Emitter::open(config(dir.path()), vec![cloud.clone(), cloud], fake.clone()).unwrap();
+    emit(&emitter, 2);
+    answers(&fake, &[(403, "nope", None), (503, "", None)]);
+    let r = emitter.flush().await;
+    assert_eq!((r.failed, r.refused, emitter.pending()), (2, 0, 2));
+    assert_eq!(emitter.flush().await.delivered, 2);
+}
+
+#[tokio::test]
+async fn a_413_without_a_code_splits_too_and_one_event_too_large_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeMeros::new();
+    let emitter = to_cloud(&fake, dir.path()).await;
+    emit(&emitter, 8);
+    answers(&fake, &[(413, "", None), (413, "", None)]);
+    let r = emitter.flush().await;
+    assert_eq!((r.delivered, r.failed), (8, 0));
+    emit(&emitter, 1);
+    answers(&fake, &[(413, "", None)]);
+    assert_eq!(emitter.flush().await.refused, 1);
+}
+
+#[tokio::test]
+async fn the_periodic_delivery_waits_until_the_collectors_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeMeros::new();
+    let a = signed_in(&fake).await;
+    let cloud = Collector {
+        url: ISSUER.into(),
+        token: Some(a),
+    };
+    let emitter = Emitter::open(config(dir.path()), vec![cloud.clone()], fake.clone()).unwrap();
+    emit(&emitter, 1);
+    answers(&fake, &[(503, "", None)]);
+    let task = emitter.spawn(Duration::from_millis(5));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fake.requests_to("/v1/events").len(), 1, "it waits");
+    assert_eq!(emitter.pending(), 1);
+    emitter.configure(None, vec![cloud]);
+    for _ in 0..400 {
+        if emitter.pending() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(emitter.pending(), 0);
+    task.abort();
 }

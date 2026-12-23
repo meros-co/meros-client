@@ -2094,6 +2094,39 @@ async fn a_failed_delivery_says_why() {
 }
 
 #[tokio::test]
+async fn a_busy_collector_says_when_and_a_refusal_drops_the_batch() {
+    let env = Env::new();
+    env.sign_in().await;
+    env.fake.state().event_refusals = [
+        (429, "rate_limited".into(), Some(90)),
+        (422, "invalid_body".into(), None),
+    ]
+    .into();
+    let events = json!({"events": [{"type": "example-app.thing.happened"}]});
+    let busy = env.ok("events.send", events).await;
+    assert_eq!((&busy["pending"], &busy["refused"]), (&json!(1), &json!(0)));
+    assert_eq!(busy["delivery_error"]["retry_after"], 90);
+
+    // Refused for good: gone, and the next call reports the loss, though
+    // it is another process.
+    let refused = env.ok("events.flush", json!({})).await;
+    assert_eq!(
+        (&refused["refused"], &refused["pending"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(refused["delivery_error"]["code"], "invalid_body");
+    assert!(refused["delivery_error"].get("retry_after").is_none());
+    let next = env.ok("events.flush", json!({})).await;
+    assert_eq!(
+        (&next["delivered"], &next["pending"]),
+        (&json!(1), &json!(0))
+    );
+    let arrived = env.fake.state().events.clone();
+    assert_eq!(arrived[0]["type"], "example-app.events.dropped");
+    assert_eq!(arrived[0]["attrs"]["count"], 1);
+}
+
+#[tokio::test]
 async fn instance_members_are_kept_and_verified_offline() {
     let env = Env::new();
     env.fake

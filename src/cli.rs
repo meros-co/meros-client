@@ -2908,9 +2908,13 @@ impl Ctx {
             out["duplicates"] = json!(r.duplicates);
             out["rejected"] = json!(r.rejected);
             out["failed"] = json!(r.failed);
+            out["refused"] = json!(r.refused);
             if let Some(e) = &r.error {
                 out["delivery_error"] =
                     json!({"code": e.code, "message": e.message, "status": e.status});
+                if let Some(s) = e.retry_after {
+                    out["delivery_error"]["retry_after"] = json!(s);
+                }
             }
         }
         Ok(out)

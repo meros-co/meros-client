@@ -878,11 +878,19 @@ Input: `events`, an array of:
   session).
 
 Returns `{instance, pending, delivered, accepted, duplicates, rejected,
-failed}`, plus `delivery_error: {code, message, status}` when a collector
-didn't take the batch: `network` offline, else its refusal (such as
-`insufficient_scope`). What isn't delivered stays in `events/outbox.json` and goes with
-the next `events.send` or `events.flush`, under the same ids. A collector
-that already took one counts it as a duplicate.
+failed, refused}`, plus `delivery_error: {code, message, status,
+retry_after?}` when a collector didn't take the batch: `network` offline,
+else its refusal.
+
+- With no response, `401`, `408`, `429` or `5xx`, the batch stays in
+  `events/outbox.json` and goes with the next `events.send` or
+  `events.flush`, under the same ids. A collector that already took one
+  counts it as a duplicate. Wait before trying again: `retry_after` seconds
+  when it is there, else longer after each failure.
+- Any other `4xx` (such as `insufficient_scope`) would refuse the batch
+  again, so it is dropped: `refused` counts its events, and a
+  `{product}.events.dropped` event reports them. Events queued behind it go
+  with the next delivery.
 
 ### `events.relay`
 
@@ -983,7 +991,9 @@ Useful knobs for `fake.set`:
   - `sso_audiences`, `sso_sub`;
 - device registration: `registered_devices` (id → `[pubkey, account]`),
   `devices_scope` (false refuses with `insufficient_scope`);
-- refusals: `support_rate_limited`, `open_ticket_cap`, `unknown_products`;
+- refusals: `support_rate_limited`, `open_ticket_cap`, `unknown_products`,
+  `event_refusals` (the event collector's next answers, each `[status, code,
+  retry_after]`);
 - limits: `event_batch_cap`, `file_cap` and `file_quota`.
 
 ## Testing
