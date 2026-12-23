@@ -40,8 +40,8 @@ use crate::{
     AccessTokenSource, AccountSupportApi, AuthConfig, BrowserSignInOptions, DeviceIdentity,
     DeviceSignIn, DeviceSigner, Error, FeedResponse, LicenseClient, LicenseConfig, LicenseDevice,
     MerosAuth, MerosCloud, MerosFeeds, MerosUser, NewSession, PasswordStep, ServerConfig,
-    ServerDevice, ServerLicenseClient, ServerRenewal, SignInClaim, SupportApi, SupportThread,
-    SupportTicket, TokenStore, Transport, verify_licence, verify_pack_for,
+    ServerDevice, ServerLicenseClient, ServerRenewal, SignInClaim, StaticToken, SupportApi,
+    SupportThread, SupportTicket, TokenStore, Transport, verify_licence, verify_pack_for,
 };
 
 /// Exit codes.
@@ -2910,8 +2910,11 @@ impl Ctx {
             out["failed"] = json!(r.failed);
             out["refused"] = json!(r.refused);
             if let Some(e) = &r.error {
-                out["delivery_error"] =
-                    json!({"code": e.code, "message": e.message, "status": e.status});
+                out["delivery_error"] = json!({
+                    "code": self.without_tokens(&e.code),
+                    "message": self.without_tokens(&e.message),
+                    "status": e.status,
+                });
                 if let Some(s) = e.retry_after {
                     out["delivery_error"]["retry_after"] = json!(s);
                 }
@@ -2920,8 +2923,20 @@ impl Ctx {
         Ok(out)
     }
 
-    /// `collectors`: `[{"url": ..., "auth": "signin" | "none"}]`; default
-    /// the issuer with the signed-in session.
+    /// `s` with no collector's token in it, should a collector's answer
+    /// repeat the one it was sent.
+    fn without_tokens(&self, s: &str) -> String {
+        let list = self.input.get("collectors").and_then(|v| v.as_array());
+        list.into_iter()
+            .flatten()
+            .filter_map(|c| c["token"].as_str().filter(|t| !t.is_empty()))
+            .fold(s.to_string(), |s, t| s.replace(t, "***"))
+    }
+
+    /// `collectors`: `[{"url": ..., "auth": "signin" | "token" | "none"}]`,
+    /// with the collector's own `token` for `token`; default the issuer with
+    /// the signed-in session. The token is used from the input only: nothing
+    /// here stores or repeats it.
     async fn collectors(&self) -> Result<Vec<Collector>, Error> {
         let list = match self.input.get("collectors") {
             Some(Value::Array(a)) => a.clone(),
@@ -2934,16 +2949,27 @@ impl Ctx {
                 .as_str()
                 .ok_or_else(|| bad_input("Each collector needs a `url`."))?
                 .to_string();
-            let token: Option<Arc<dyn AccessTokenSource>> =
-                match c["auth"].as_str().unwrap_or("signin") {
-                    "signin" => Some(self.signed_in().await?),
-                    "none" => None,
-                    other => {
-                        return Err(bad_input(format!(
-                            "Collector `auth` is `signin` or `none`, not `{other}`."
-                        )));
-                    }
-                };
+            let token: Option<Arc<dyn AccessTokenSource>> = match c["auth"]
+                .as_str()
+                .unwrap_or("signin")
+            {
+                "signin" => Some(self.signed_in().await?),
+                "token" => {
+                    let token = c["token"]
+                            .as_str()
+                            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
+                            .ok_or_else(|| {
+                                bad_input("A collector with `auth` `token` needs its `token`, with no spaces.")
+                            })?;
+                    Some(Arc::new(StaticToken(token.to_string())))
+                }
+                "none" => None,
+                other => {
+                    return Err(bad_input(format!(
+                        "Collector `auth` is `signin`, `token` or `none`, not `{other}`."
+                    )));
+                }
+            };
             out.push(Collector { url, token });
         }
         Ok(out)

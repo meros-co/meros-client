@@ -874,8 +874,10 @@ Input: `events`, an array of:
   10,000 events wait.
 - It delivers at once unless `"flush": false`.
 - Optional: `edition`, `site`, and `collectors`
-  (`[{"url": …, "auth": "signin" | "none"}]`; default: the issuer with the
-  session).
+  (`[{"url": …, "auth": "signin" | "token" | "none"}]`; default: the issuer
+  with the session). `signin` sends the session's token. `token` sends the
+  collector's own, given beside it as `"token": "…"` in every call: the
+  helper never writes it to the state directory, a log or an error.
 
 Returns `{instance, pending, delivered, accepted, duplicates, rejected,
 failed, refused}`, plus `delivery_error: {code, message, status,

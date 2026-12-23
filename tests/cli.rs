@@ -2093,6 +2093,166 @@ async fn a_failed_delivery_says_why() {
     assert_eq!(out["delivery_error"]["status"], 401);
 }
 
+/// The cloud and a collector on the local network with a token of its own;
+/// `down` names the host that can't be reached.
+struct TwoCollectors {
+    cloud: Arc<FakeMeros>,
+    down: std::sync::Mutex<Option<&'static str>>,
+    /// Each event the local collector took, once.
+    local: std::sync::Mutex<Vec<Value>>,
+}
+
+const LOCAL: &str = "http://127.0.0.1:9";
+const LOCAL_TOKEN: &str = "local-collector-secret";
+
+impl Transport for TwoCollectors {
+    fn send(&self, r: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, Error>> {
+        let down = *self.down.lock().unwrap();
+        if down.is_some_and(|host| r.url.starts_with(host)) {
+            return Box::pin(async { Err(Error::new(None, "network", "No connection: test.")) });
+        }
+        if !r.url.starts_with(LOCAL) {
+            assert!(r.headers.iter().all(|(_, v)| !v.contains(LOCAL_TOKEN)));
+            return self.cloud.send(r);
+        }
+        let bearer = format!("Bearer {LOCAL_TOKEN}");
+        let known = r.headers.iter().any(|(_, v)| *v == bearer);
+        let answer = if known {
+            let events: Vec<Value> = serde_json::from_slice(&r.body).unwrap();
+            let mut taken = self.local.lock().unwrap();
+            let new: Vec<Value> = events
+                .iter()
+                .filter(|e| !taken.iter().any(|t| t["id"] == e["id"]))
+                .cloned()
+                .collect();
+            let (accepted, duplicates) = (new.len(), events.len() - new.len());
+            taken.extend(new);
+            (
+                202,
+                json!({"accepted": accepted, "duplicates": duplicates, "rejected": 0}),
+            )
+        } else {
+            // One that repeats what it was sent.
+            let sent = r.headers.iter().map(|(_, v)| v.as_str());
+            let sent = sent.collect::<Vec<_>>().join(" ");
+            (
+                401,
+                json!({"error": "invalid_token", "message": format!("Unknown: {sent}")}),
+            )
+        };
+        let (status, body) = answer;
+        Box::pin(async move { Ok(HttpResponse::new(status, body.to_string())) })
+    }
+}
+
+fn kinds(events: &[Value]) -> Vec<&str> {
+    events.iter().map(|e| e["type"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_collector_that_is_down_costs_the_other_nothing() {
+    let env = Env::new();
+    env.sign_in().await;
+    let net = Arc::new(TwoCollectors {
+        cloud: env.fake.clone(),
+        down: Default::default(),
+        local: Default::default(),
+    });
+    let send = async |kind: Option<&str>, token: &str| {
+        let mut input = env.base();
+        input["collectors"] = json!([
+            {"url": ISSUER, "auth": "signin"},
+            {"url": LOCAL, "auth": "token", "token": token},
+        ]);
+        let command = match kind {
+            Some(kind) => {
+                input["events"] = json!([{"type": kind}]);
+                "events.send"
+            }
+            None => "events.flush",
+        };
+        let o = cli::run(command, input, net.clone()).await;
+        assert_eq!(o.exit, exit::OK, "{}", o.output);
+        assert!(!o.output.to_string().contains(token), "{}", o.output);
+        o.output
+    };
+    let cloud = || env.fake.state().events.clone();
+    let local = || net.local.lock().unwrap().clone();
+
+    // Both up, each with its own token.
+    let out = send(Some("example-app.both.up"), LOCAL_TOKEN).await;
+    assert_eq!((&out["delivered"], &out["pending"]), (&json!(1), &json!(0)));
+
+    // Either one down: the other has the event in the same call, and the
+    // one that was down gets it, once, when it is back.
+    for (host, kind) in [
+        (ISSUER, "example-app.cloud.down"),
+        (LOCAL, "example-app.local.down"),
+    ] {
+        *net.down.lock().unwrap() = Some(host);
+        let out = send(Some(kind), LOCAL_TOKEN).await;
+        assert_eq!((&out["failed"], &out["pending"]), (&json!(1), &json!(1)));
+        assert_eq!(out["delivery_error"]["code"], "network");
+        let (up, missed) = if host == ISSUER {
+            (local(), cloud())
+        } else {
+            (cloud(), local())
+        };
+        assert!(kinds(&up).contains(&kind));
+        assert!(!kinds(&missed).contains(&kind));
+        *net.down.lock().unwrap() = None;
+        let out = send(None, LOCAL_TOKEN).await;
+        assert_eq!((&out["delivered"], &out["pending"]), (&json!(1), &json!(0)));
+    }
+    let all = [
+        "example-app.both.up",
+        "example-app.cloud.down",
+        "example-app.local.down",
+    ];
+    assert_eq!(kinds(&cloud()), all);
+    assert_eq!(kinds(&local()), all);
+
+    // A token the collector refuses isn't repeated, and the event waits.
+    let out = send(Some("example-app.token.wrong"), "a-wrong-secret").await;
+    assert_eq!(out["delivery_error"]["code"], "invalid_token");
+    assert_eq!(out["delivery_error"]["message"], "Unknown: application/json Bearer ***");
+    assert_eq!(out["pending"], 1);
+    assert_eq!(kinds(&cloud()).len(), 4);
+
+    // Neither token is anywhere in the state directory.
+    let mut dirs = vec![env.dir.path().to_path_buf()];
+    let mut files = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            files += 1;
+            // A lock file held elsewhere can't be read on Windows.
+            let text = std::fs::read(&path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&text);
+            assert!(!text.contains(LOCAL_TOKEN), "{}", path.display());
+            assert!(!text.contains("a-wrong-secret"), "{}", path.display());
+        }
+    }
+    assert!(files > 2, "{files} files");
+}
+
+#[tokio::test]
+async fn a_collector_token_must_be_given_and_isnt_repeated_when_it_cant_be_sent() {
+    let env = Env::new();
+    for token in [json!(null), json!(""), json!(7), json!("two\nlines")] {
+        let input = json!({"events": [{"type": "example-app.a.b"}],
+            "collectors": [{"url": LOCAL, "auth": "token", "token": token}]});
+        let o = env.run("events.send", input).await;
+        assert_eq!(o.exit, exit::USAGE, "{}", o.output);
+        assert_eq!(o.output["error"]["code"], "bad_input");
+        assert!(!o.output.to_string().contains("lines"), "{}", o.output);
+    }
+}
+
 #[tokio::test]
 async fn a_busy_collector_says_when_and_a_refusal_drops_the_batch() {
     let env = Env::new();
