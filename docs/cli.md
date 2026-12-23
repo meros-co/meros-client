@@ -184,8 +184,12 @@ own rotating refresh token, and its own pending device grant. A console can keep
 sessions side by side. Sessions never appear in anything the app exports:
 they live only in the state directory.
 
-The helper never decides who a person is locally: it reports `sub`, `name`
-and `email`. Key people on `sub`, never on email.
+The helper never decides who a person is locally: it reports `sub`, `name`,
+`email` and `email_verified`. Key people on `sub`, never on email. To match a
+first sign-in to an account that already exists by email, require
+`"email_verified": true`: Meros also signs in people who haven't confirmed
+their email. It is false when the service doesn't say, and for a session
+stored before the helper kept it, until the next sign-in.
 
 **Read-only commands** (`server.status`, `server.verify`, `license.status`,
 `signin.status`, `signin.list`) create nothing: no directory, no key, no lock file. They
@@ -313,7 +317,8 @@ Returns:
 
 ```json
 {"status": "signed_in", "session": "user-u1",
- "user": {"id": "u1", "name": "Pat", "email": "pat@example.com"},
+ "user": {"id": "u1", "name": "Pat", "email": "pat@example.com",
+          "email_verified": true},
  "replaced_previous": false, "acr": "urn:meros:acr:pwd", "amr": ["pwd"]}
 ```
 
@@ -398,8 +403,8 @@ Call it every `interval` seconds:
 
 - `{"status": "pending", "interval": 5}`: wait and poll again. The interval
   goes up when the service says to slow down; use the new value.
-- `{"status": "signed_in", "user": {"id", "name", "email"}}`: done. The
-  session is stored. When the grant asked for `acr_values`, they're echoed
+- `{"status": "signed_in", "user": {"id", "name", "email",
+  "email_verified"}}`: done. The session is stored. When the grant asked for `acr_values`, they're echoed
   back as `acr_values`.
 - Exit 1 with `access_denied` or `expired_token`: the sign-in is forgotten;
   start again.
@@ -922,7 +927,7 @@ real binary without writing its own fake.
 
 | What | Value |
 |---|---|
-| The signed-in user | `sub` `u1`, name `Pat`, email `pat@example.com` |
+| The signed-in user | `sub` `u1`, name `Pat`, email `pat@example.com`, verified |
 | Their personal account | `acct-personal` |
 | The clock | 2026-10-17 12:00 UTC, moved with `fake.advance` |
 | Browser sign-in | Pushed requests and `iss` on; `fake.authorize` answers the sign-in page, and `signin.browser.loopback` is approved at once |
@@ -960,7 +965,8 @@ Useful knobs for `fake.set`:
   - `entitlement_expires_at` (RFC 3339);
 - sign-in:
   - `device_grant` (false hides the grant), `par`, `authorize_iss`;
-  - `browser_user` (`[sub, name, email]`);
+  - `browser_user` (`[sub, name, email]`), `email_verified` (null leaves it
+    out of the answers);
   - `credentials` (`[email, password]`), `totp` (the code that passes),
     `password_clients`, `password_refusal` (`[status, code]`);
   - `id_token_overrides` (claims laid over every id_token);

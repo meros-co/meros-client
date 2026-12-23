@@ -803,6 +803,7 @@ async fn several_identities_each_keep_their_own_session() {
         (done["user"]["id"].clone(), done["user"]["email"].clone()),
         (json!("u1"), json!("pat@example.com"))
     );
+    assert_eq!(done["user"]["email_verified"], true);
     let list = env.ok("signin.list", json!({})).await;
     let handles: Vec<&str> = list["sessions"]
         .as_array()

@@ -112,6 +112,12 @@ pub struct MerosUser {
     pub name: String,
     #[serde(default)]
     pub email: String,
+    /// Whether Meros has confirmed that `email` is this person's. Meros also
+    /// signs in people who haven't confirmed theirs. False unless the service
+    /// said `true`, and for a session stored before this was kept. Match a
+    /// person to an existing account by email only when it is true.
+    #[serde(default, deserialize_with = "only_true")]
+    pub email_verified: bool,
 }
 
 impl MerosUser {
@@ -123,6 +129,12 @@ impl MerosUser {
             &self.name
         }
     }
+}
+
+/// True only for JSON `true`: anything else isn't a confirmation, and no
+/// reason to fail the sign-in.
+fn only_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)? == serde_json::Value::Bool(true))
 }
 
 fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -707,6 +719,7 @@ impl MerosAuth {
             id: text("sub"),
             name: text("name"),
             email: text("email"),
+            email_verified: claims["email_verified"] == serde_json::Value::Bool(true),
         };
         if user.name.is_empty() && user.email.is_empty() {
             // An id_token without profile claims: the profile is at userinfo.
@@ -1517,5 +1530,20 @@ mod tests {
         assert_eq!((u.id.as_str(), u.label()), ("42", "a@b.test"));
         let u: MerosUser = serde_json::from_str(r#"{"sub":"u1","name":"Pat"}"#).unwrap();
         assert_eq!(u.label(), "Pat");
+    }
+
+    #[test]
+    fn an_email_is_verified_only_when_the_service_says_true() {
+        let verified = |json: &str| {
+            serde_json::from_str::<MerosUser>(json)
+                .unwrap()
+                .email_verified
+        };
+        assert!(verified(r#"{"sub":"u1","email_verified":true}"#));
+        assert!(!verified(r#"{"sub":"u1"}"#));
+        for other in ["false", "null", "1", r#""true""#] {
+            let json = format!(r#"{{"sub":"u1","email_verified":{other}}}"#);
+            assert!(!verified(&json), "{other}");
+        }
     }
 }

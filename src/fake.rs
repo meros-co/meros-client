@@ -204,6 +204,8 @@ pub struct FakeState {
     pub authorize_iss: bool,
     /// The user a browser or password sign-in signs in: `(sub, name, email)`.
     pub browser_user: (String, String, String),
+    /// The signed-in user's `email_verified`; None leaves it out.
+    pub email_verified: Option<bool>,
     /// Clients allowed the password grant; empty allows every client.
     pub password_clients: BTreeSet<String>,
     /// Refuses the next password sign-ins with this status and code, such
@@ -342,6 +344,7 @@ impl Default for FakeState {
             par: true,
             authorize_iss: true,
             browser_user: ("u1".into(), "Pat".into(), "pat@example.com".into()),
+            email_verified: Some(true),
             password_clients: BTreeSet::new(),
             password_refusal: None,
             password_failures: HashMap::new(),
@@ -493,6 +496,9 @@ impl FakeState {
             "iss": issuer, "aud": client, "sub": sub, "name": name, "email": email,
             "nonce": nonce, "iat": now, "exp": now + 3600, "amr": amr, "acr": acr,
         });
+        if let Some(verified) = self.email_verified {
+            claims["email_verified"] = json!(verified);
+        }
         for (k, v) in &self.id_token_overrides {
             claims[k] = v.clone();
         }
@@ -953,10 +959,13 @@ fn oauth_token(st: &mut FakeState, r: &HttpRequest, issuer: &str) -> HttpRespons
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let claims = json!({
+            let mut claims = json!({
                 "iss": issuer, "aud": client, "sub": st.sso_sub, "name": "Pat",
                 "email": "pat@example.com", "nonce": nonce, "iat": now, "exp": now + 3600,
             });
+            if let Some(verified) = st.email_verified {
+                claims["email_verified"] = json!(verified);
+            }
             t["id_token"] = json!(format!(
                 "{}.{}.sig",
                 URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#),
@@ -2077,7 +2086,11 @@ fn cloud(
     match (r.method.as_str(), segs) {
         ("GET", ["oauth", "userinfo"]) => {
             let (sub, name, email) = &st.browser_user;
-            reply(200, json!({"sub": sub, "name": name, "email": email}))
+            let mut user = json!({"sub": sub, "name": name, "email": email});
+            if let Some(verified) = st.email_verified {
+                user["email_verified"] = json!(verified);
+            }
+            reply(200, user)
         }
         ("GET", ["v1", "inventory", product]) => {
             if !st.features.contains(&format!("{product}.inventory")) {

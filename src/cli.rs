@@ -3474,7 +3474,9 @@ fn file_safe(s: &str) -> String {
 }
 
 fn user_json(u: &MerosUser) -> Value {
-    json!({"id": u.id, "name": u.name, "email": u.email})
+    json!({
+        "id": u.id, "name": u.name, "email": u.email, "email_verified": u.email_verified,
+    })
 }
 
 fn file_json(f: &crate::MerosFile) -> Value {

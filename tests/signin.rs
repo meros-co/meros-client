@@ -201,6 +201,63 @@ async fn the_id_token_must_be_this_clients_and_this_sign_ins() {
 }
 
 #[tokio::test]
+async fn whether_the_email_is_verified_comes_from_the_id_token_and_is_kept() {
+    for (says, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let fake = FakeMeros::new();
+        fake.state().email_verified = says;
+        let store = Arc::new(MemoryTokenStore::default());
+        let config = auth(&fake).config.clone();
+        let a = MerosAuth::new(config.clone(), fake.clone(), store.clone());
+        let page = a.begin_sign_in().await;
+        let user = a.complete_sign_in(&fake.approve(&page)).await.unwrap();
+        assert_eq!(user.email_verified, expected, "{says:?}");
+        // The next run reads the same.
+        let again = MerosAuth::new(config, fake.clone(), store);
+        again.load().await;
+        assert_eq!(again.user(), Some(user), "{says:?}");
+    }
+}
+
+#[tokio::test]
+async fn whether_the_email_is_verified_comes_from_userinfo_too() {
+    for (says, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let fake = FakeMeros::new();
+        // An id_token without profile claims; the device grant never has one.
+        fake.state().email_verified = says;
+        fake.state().id_token_overrides = json!({"name": "", "email": "", "email_verified": null})
+            .as_object()
+            .unwrap()
+            .clone();
+        let a = auth(&fake);
+        let page = a.begin_sign_in().await;
+        let user = a.complete_sign_in(&fake.approve(&page)).await.unwrap();
+        assert_eq!(user.email, "pat@example.com");
+        assert_eq!(user.email_verified, expected, "{says:?}");
+
+        let a = auth(&fake);
+        let mut d = a.begin_device_sign_in().await.unwrap();
+        fake.approve_device(&d.user_code);
+        let user = a.poll_device_sign_in(&mut d).await.unwrap().unwrap();
+        assert_eq!(user.email_verified, expected, "{says:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_stored_before_email_verified_was_kept_isnt_verified() {
+    let fake = FakeMeros::new();
+    let store = Arc::new(MemoryTokenStore::default());
+    let config = auth(&fake).config.clone();
+    let a = MerosAuth::new(config.clone(), fake.clone(), store.clone());
+    let page = a.begin_sign_in().await;
+    a.complete_sign_in(&fake.approve(&page)).await.unwrap();
+    let old = json!({"sub": "u1", "name": "Pat", "email": "pat@example.com"});
+    store.write("meros.user", Some(old.to_string())).await;
+    let again = MerosAuth::new(config, fake.clone(), store);
+    again.load().await;
+    assert!(!again.user().unwrap().email_verified);
+}
+
+#[tokio::test]
 async fn iss_is_required_when_the_issuer_sends_it() {
     let fake = FakeMeros::new();
     let a = auth(&fake);
