@@ -867,7 +867,7 @@ pub enum FeedResponse {
 /// Signed data-pack feeds (`/v1/feeds/{product}/{pack}`). Public packs
 /// need no `token`; entitled ones answer `401` without one and
 /// `403 not_entitled` without the product's entitlement. Verify what comes
-/// back with [`verify_pack`] before using it.
+/// back with [`verify_pack_for`] before using it.
 pub struct MerosFeeds {
     /// The issuer, such as the staging or production meros.co origin.
     pub base_url: String,
@@ -990,7 +990,9 @@ impl MerosFeeds {
 /// key)` table: Ed25519 over the exact `signed` bytes, with no
 /// re-serialization. Returns the decoded header (`product`, `pack`,
 /// `version`, `kid`, `issued_at`) and the pack's payload, read from the
-/// signed bytes rather than any convenience copy.
+/// signed bytes rather than any convenience copy. It says that the pack is
+/// genuine, not that it is the one asked for: use [`verify_pack_for`] for
+/// that.
 pub fn verify_pack(
     keys: &[(&str, &str)],
     signed: &str,
@@ -1011,6 +1013,28 @@ pub fn verify_pack(
     let kid = header["kid"].as_str().unwrap_or_default();
     meros_entitlement::verify_signature(keys, kid, signed.as_bytes(), signature)
         .map_err(|e| e.to_string())?;
+    Ok((header, payload))
+}
+
+/// [`verify_pack`], and that the signed header names this `product` and
+/// `pack`. One key signs every pack, so a genuine pack of another product,
+/// or another of this one's, is refused here.
+pub fn verify_pack_for(
+    keys: &[(&str, &str)],
+    product: &str,
+    pack: &str,
+    signed: &str,
+    signature: &str,
+) -> Result<(Value, Value), String> {
+    let (header, payload) = verify_pack(keys, signed, signature)?;
+    let named = |k: &str| header[k].as_str().unwrap_or_default();
+    if (named("product"), named("pack")) != (product, pack) {
+        return Err(format!(
+            "this pack is {}/{}, not {product}/{pack}",
+            named("product"),
+            named("pack")
+        ));
+    }
     Ok((header, payload))
 }
 

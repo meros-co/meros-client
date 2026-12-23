@@ -41,7 +41,7 @@ use crate::{
     DeviceSignIn, DeviceSigner, Error, FeedResponse, LicenseClient, LicenseConfig, LicenseDevice,
     MerosAuth, MerosCloud, MerosFeeds, MerosUser, NewSession, PasswordStep, ServerConfig,
     ServerDevice, ServerLicenseClient, ServerRenewal, SignInClaim, SupportApi, SupportThread,
-    SupportTicket, TokenStore, Transport, verify_licence, verify_pack,
+    SupportTicket, TokenStore, Transport, verify_licence, verify_pack_for,
 };
 
 /// Exit codes.
@@ -2672,7 +2672,7 @@ impl Ctx {
         let answer = |c: &Value, from_cache: bool| -> Result<Value, Error> {
             let signed = c["signed"].as_str().unwrap_or_default();
             let signature = c["signature"].as_str().unwrap_or_default();
-            let (header, payload) = verify_pack(&table, signed, signature)
+            let (header, payload) = verify_pack_for(&table, &product, &pack, signed, signature)
                 .map_err(|e| Error::new(None, "verify_failed", format!("Pack: {e}")))?;
             Ok(json!({
                 "product": header["product"], "pack": header["pack"],
@@ -2740,8 +2740,10 @@ impl Ctx {
                 format!("No copy of {product}/{pack} is cached."),
             )
         })?;
-        let (header, payload) = verify_pack(
+        let (header, payload) = verify_pack_for(
             &table,
+            product,
+            pack,
             c["signed"].as_str().unwrap_or_default(),
             c["signature"].as_str().unwrap_or_default(),
         )

@@ -12,7 +12,7 @@
 //!   (RFC 8628) for devices with no browser.
 //! - [`MerosCloud`]: profiles, versioned documents, files, accounts,
 //!   entitlements, inventory and login tokens; [`MerosFeeds`] and
-//!   [`verify_pack`] for signed data packs.
+//!   [`verify_pack_for`] for signed data packs.
 //! - [`InstanceClient`]: cloud-managed users, as the instance: its members
 //!   and roles, relay grants, and verified messages from its channel;
 //!   [`channel::InstanceChannel`] (feature `channel`) keeps it on the
@@ -69,7 +69,7 @@ pub use cloud::{
     DeviceRegistration, ENTITLEMENT_GRACE_SECS, EntitlementAnswer, EntitlementCache, FeedResponse,
     HeldEntitlements, MerosAccount, MerosCloud, MerosDoc, MerosDocInfo, MerosDocVersion,
     MerosFeeds, MerosFile, MerosPack, MerosProfile, canonical_json, content_hash, file_hash,
-    verify_pack,
+    verify_pack, verify_pack_for,
 };
 #[cfg(feature = "entitlement")]
 pub use device::EntitlementDevice;

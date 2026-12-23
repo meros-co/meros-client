@@ -710,6 +710,44 @@ async fn packs_verify_cache_by_etag_and_stand_offline() {
     );
 }
 
+/// Answers every pack request with `instead`, genuinely signed.
+struct Swapped {
+    fake: Arc<FakeMeros>,
+    instead: &'static str,
+}
+
+impl Transport for Swapped {
+    fn send(&self, mut r: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, Error>> {
+        r.url = r.url.replace("/feeds/example-app/regions", self.instead);
+        self.fake.send(r)
+    }
+}
+
+#[tokio::test]
+async fn a_pack_signed_for_something_else_is_refused_and_not_cached() {
+    let env = Env::new();
+    env.fake
+        .publish_pack("other-app", "regions", json!({"n": 1}), false);
+    env.fake
+        .publish_pack("example-app", "history", json!({"n": 2}), false);
+    let mut input = env.base();
+    input["pack"] = json!("regions");
+    for instead in ["/feeds/other-app/regions", "/feeds/example-app/history"] {
+        let swapped = Arc::new(Swapped {
+            fake: env.fake.clone(),
+            instead,
+        });
+        let out = cli::run("cloud.feed", input.clone(), swapped).await;
+        assert_eq!(out.exit, exit::LOCAL, "{instead}");
+        assert_eq!(out.output["error"]["code"], "verify_failed", "{instead}");
+        assert_eq!(
+            env.refused("cloud.feed", json!({"pack": "regions", "cache_only": true}))
+                .await,
+            (exit::LOCAL, "not_cached".into())
+        );
+    }
+}
+
 #[tokio::test]
 async fn entitlements_fall_back_to_the_last_answer_offline() {
     let env = Env::new();

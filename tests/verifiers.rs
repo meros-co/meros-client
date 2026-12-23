@@ -4,7 +4,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signer, SigningKey};
-use meros_client::{verify_licence, verify_members, verify_message, verify_pack};
+use meros_client::{verify_licence, verify_members, verify_message, verify_pack, verify_pack_for};
 use serde_json::{Value, json};
 
 const SEED: [u8; 32] = [21; 32];
@@ -172,6 +172,38 @@ fn packs_verify_over_the_signed_text_and_say_why_they_refuse() {
     );
     assert_eq!(
         refused(&keys, &signed, &sign("else")),
+        "signature verification failed"
+    );
+}
+
+#[test]
+fn a_genuine_pack_of_another_product_or_name_is_refused() {
+    let key = key();
+    let keys = [("k", key.as_str())];
+    let signed = |header: &str| format!("MEROSPACK1.{}.{}", b64(header), b64(r#"{"n":1}"#));
+    let check = |signed: &str, signature: &str| {
+        verify_pack_for(&keys, "example-app", "regions", signed, signature)
+    };
+    let ours = signed(r#"{"kid":"k","product":"example-app","pack":"regions","version":3}"#);
+    let (header, payload) = check(&ours, &sign(&ours)).unwrap();
+    assert_eq!((&header["version"], &payload["n"]), (&json!(3), &json!(1)));
+    for (header, why) in [
+        (
+            r#"{"kid":"k","product":"other-app","pack":"regions"}"#,
+            "this pack is other-app/regions, not example-app/regions",
+        ),
+        (
+            r#"{"kid":"k","product":"example-app","pack":"history"}"#,
+            "this pack is example-app/history, not example-app/regions",
+        ),
+        (r#"{"kid":"k"}"#, "this pack is /, not example-app/regions"),
+    ] {
+        let s = signed(header);
+        assert_eq!(check(&s, &sign(&s)).unwrap_err(), why);
+    }
+    // The signature comes first.
+    assert_eq!(
+        check(&ours, &sign("else")).unwrap_err(),
         "signature verification failed"
     );
 }
