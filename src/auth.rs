@@ -545,7 +545,8 @@ impl MerosAuth {
 
     /// Asks once whether the person has approved `sign_in`. `Ok(None)`
     /// means not yet: wait `sign_in.interval` seconds (raised here when the
-    /// issuer says `slow_down`) and ask again. Fails with `expired_token`
+    /// issuer says `slow_down`) and ask again. So does a request that got no
+    /// response: the code is still good, until it expires. Fails with `expired_token`
     /// once the codes run out and `access_denied` when the person declines;
     /// start over with [`begin_device_sign_in`](Self::begin_device_sign_in)
     /// either way. On approval the session is stored as for any sign-in.
@@ -567,6 +568,7 @@ impl MerosAuth {
             Ok(access) => self.signed_in_with(&access).await.map(Some),
             Err(e) => match e.code.as_str() {
                 "authorization_pending" => Ok(None),
+                _ if e.offline() => Ok(None),
                 // RFC 8628 section 3.5: 5 seconds more from now on.
                 "slow_down" => {
                     sign_in.interval += 5;

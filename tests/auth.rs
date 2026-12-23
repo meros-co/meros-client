@@ -247,6 +247,59 @@ async fn a_device_signs_in_with_a_code_approved_elsewhere() {
     );
 }
 
+/// Offline while `down`.
+struct Flaky {
+    fake: Arc<FakeMeros>,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl meros_client::Transport for Flaky {
+    fn send(
+        &self,
+        r: meros_client::HttpRequest,
+    ) -> meros_client::BoxFuture<'_, Result<meros_client::HttpResponse, meros_client::Error>> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(meros_client::Error::new(None, "network", "No connection"))
+            });
+        }
+        self.fake.send(r)
+    }
+}
+
+#[tokio::test]
+async fn a_code_sign_in_waits_out_a_lost_connection_but_not_its_code() {
+    let fake = FakeMeros::new();
+    let net = Arc::new(Flaky {
+        fake: fake.clone(),
+        down: false.into(),
+    });
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+    let now = clock.clone();
+    let a = MerosAuth::new(
+        auth(&fake).config.clone(),
+        net.clone(),
+        Arc::new(MemoryTokenStore::default()),
+    )
+    .with_clock(move || now.load(std::sync::atomic::Ordering::SeqCst));
+    let mut d = a.begin_device_sign_in().await.unwrap();
+    let mut other = a.begin_device_sign_in().await.unwrap();
+    net.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..3 {
+        assert_eq!(a.poll_device_sign_in(&mut d).await.unwrap(), None);
+    }
+    assert_eq!(d.interval, 5);
+    net.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    fake.approve_device(&d.user_code);
+    let user = a.poll_device_sign_in(&mut d).await.unwrap().unwrap();
+    assert_eq!(user.id, "u1");
+    // Still offline when the code runs out: it ends.
+    net.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    clock.fetch_add(601, std::sync::atomic::Ordering::SeqCst);
+    let e = a.poll_device_sign_in(&mut other).await.unwrap_err();
+    assert_eq!(e.code, "expired_token");
+}
+
 #[tokio::test]
 async fn polling_too_fast_slows_the_device_down() {
     let fake = FakeMeros::new();

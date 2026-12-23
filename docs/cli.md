@@ -402,7 +402,8 @@ new tokens.
 Call it every `interval` seconds:
 
 - `{"status": "pending", "interval": 5}`: wait and poll again. The interval
-  goes up when the service says to slow down; use the new value.
+  goes up when the service says to slow down; use the new value. A poll that
+  couldn't reach the service is pending too, until the code expires.
 - `{"status": "signed_in", "user": {"id", "name", "email",
   "email_verified"}}`: done. The session is stored. When the grant asked for `acr_values`, they're echoed
   back as `acr_values`.
