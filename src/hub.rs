@@ -23,6 +23,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::Error;
 #[cfg(feature = "reqwest")]
 use crate::channel;
@@ -44,6 +46,13 @@ pub trait HubConnection: Transport {
 pub trait HubConnector: Send + Sync {
     /// A new connection, which has seen no certificate yet.
     fn open(&self) -> Result<Arc<dyn HubConnection>, Error>;
+
+    /// A connection that takes only the certificate with this SHA-256, seen
+    /// by an earlier process (see [`LocalHub::resume`]). The default can't,
+    /// and the hub is looked for afresh.
+    fn reopen(&self, _certificate: &str) -> Result<Arc<dyn HubConnection>, Error> {
+        Err(Error::network("this connector keeps no certificate"))
+    }
 }
 
 /// Real HTTPS, taking any certificate first and only that one afterwards.
@@ -61,7 +70,17 @@ struct LanHubConnection {
 #[cfg(feature = "reqwest")]
 impl HubConnector for LanHubConnector {
     fn open(&self) -> Result<Arc<dyn HubConnection>, Error> {
-        let first = channel::FirstCertificate::default();
+        LanHubConnection::taking(channel::FirstCertificate::default())
+    }
+
+    fn reopen(&self, certificate: &str) -> Result<Arc<dyn HubConnection>, Error> {
+        LanHubConnection::taking(Arc::new(certificate.to_string().into()))
+    }
+}
+
+#[cfg(feature = "reqwest")]
+impl LanHubConnection {
+    fn taking(first: channel::FirstCertificate) -> Result<Arc<dyn HubConnection>, Error> {
         let client = reqwest::Client::builder()
             .use_preconfigured_tls(channel::lan_tls(Some(first.clone()))?)
             .redirect(reqwest::redirect::Policy::none())
@@ -132,6 +151,58 @@ struct State {
     away: Option<(Instant, Error)>,
 }
 
+/// Where a [`LocalHub`] stands, for a process that exits to go on from next
+/// time ([`LocalHub::state`], [`LocalHub::resume`]). It holds the hub's
+/// token once there is one: keep it as privately as a session.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<KeptSession>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    away: Option<KeptAway>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct KeptSession {
+    endpoint: RelayEndpoint,
+    certificate: String,
+    accepted: Option<String>,
+    /// For which grant, the token, and when it expires.
+    token: Option<(String, String, i64)>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct KeptAway {
+    /// Unix seconds.
+    until: i64,
+    status: Option<u16>,
+    code: String,
+    message: String,
+}
+
+impl HubState {
+    /// The device id of the hub events go to, while there is one.
+    pub fn relay_device_id(&self) -> Option<&str> {
+        Some(self.session.as_ref()?.endpoint.relay_device_id.as_str())
+    }
+
+    /// Until when (unix seconds) the hub is left alone, and why.
+    pub fn away(&self) -> Option<(i64, Error)> {
+        let a = self.away.as_ref()?;
+        Some((a.until, Error::new(a.status, &a.code, &a.message)))
+    }
+}
+
+impl std::fmt::Debug for HubState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubState")
+            .field("relay_device_id", &self.relay_device_id())
+            .field("away", &self.away())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A hub found, on one connection.
 struct Session {
     endpoint: RelayEndpoint,
@@ -151,6 +222,60 @@ impl LocalHub {
             client,
             options,
             state: tokio::sync::Mutex::new(State::default()),
+        }
+    }
+
+    /// Goes on from what [`state`](Self::state) gave an earlier process, set
+    /// up the same way: the same hub, on a connection that takes only the
+    /// certificate seen then, with the token given then; or, if it was away,
+    /// the rest of the wait.
+    pub fn resume(mut self, kept: HubState) -> LocalHub {
+        let session = kept.session.and_then(|k| {
+            let connection = self.options.connector.reopen(&k.certificate).ok()?;
+            Some(Session {
+                link: k.endpoint.link(connection.clone()),
+                endpoint: k.endpoint,
+                connection,
+                accepted: k.accepted,
+                token: k
+                    .token
+                    .map(|(grant, token, expires_at)| (grant, EventsToken { token, expires_at })),
+            })
+        });
+        let away = kept.away.and_then(|a| {
+            // Never longer than a new wait, should the clock have been set back.
+            let left = Duration::from_secs(u64::try_from(a.until - unix_now()).ok()?);
+            let until = Instant::now().checked_add(left.min(self.options.retry_after))?;
+            Some((until, Error::new(a.status, a.code, a.message)))
+        });
+        *self.state.get_mut() = State { session, away };
+        self
+    }
+
+    /// Where it stands, for [`resume`](Self::resume).
+    pub async fn state(&self) -> HubState {
+        let state = self.state.lock().await;
+        HubState {
+            session: state.session.as_ref().and_then(|s| {
+                Some(KeptSession {
+                    endpoint: s.endpoint.clone(),
+                    certificate: s.connection.certificate()?,
+                    accepted: s.accepted.clone(),
+                    token: s
+                        .token
+                        .as_ref()
+                        .map(|(grant, t)| (grant.clone(), t.token.clone(), t.expires_at)),
+                })
+            }),
+            away: state.away.as_ref().and_then(|(until, e)| {
+                let left = until.checked_duration_since(Instant::now())?;
+                Some(KeptAway {
+                    until: unix_now() + left.as_secs_f64().ceil() as i64,
+                    status: e.status,
+                    code: e.code.clone(),
+                    message: e.message.clone(),
+                })
+            }),
         }
     }
 

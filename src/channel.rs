@@ -80,7 +80,7 @@ impl std::fmt::Debug for ChannelPath {
 pub const RELAY_SERVICE: &str = "_meros-relay._tcp.local.";
 
 /// A relay on the LAN, from its DNS-SD record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RelayEndpoint {
     /// Its Meros device id (TXT `id`): the grant's `relay_device_id`.
     pub relay_device_id: String,

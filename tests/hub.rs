@@ -1140,3 +1140,81 @@ async fn a_real_connection_takes_only_the_first_certificate_it_sees() {
     assert_eq!((s.at_hub().len(), s.at_cloud().len()), (2, 1));
     server.abort();
 }
+
+/// A process that exits goes on from where it stood; a connector that can't
+/// pin a certificate again starts afresh.
+#[tokio::test]
+async fn a_hub_goes_on_from_what_an_earlier_one_kept() {
+    let s = Setup::new();
+    let first = s.hub(s.fake.hub_connector(), LONG);
+    s.emitter.connect_hub(None, first.clone(), None);
+    s.emit("a.one");
+    s.emitter.flush().await;
+    let kept = first.state().await;
+    assert_eq!(kept.relay_device_id(), Some(HUB));
+    assert!(!format!("{kept:?}").contains("relay-events-"));
+
+    let again = |connector: Arc<dyn HubConnector>| {
+        let options = HubOptions {
+            finder: s.fake.relay_finder(),
+            connector,
+            grants: s.grants.clone(),
+            retry_after: LONG,
+        };
+        LocalHub::new(s.client.clone(), options).resume(kept.clone())
+    };
+    s.emitter
+        .connect_hub(None, Arc::new(again(s.fake.hub_connector())), None);
+    s.emit("a.two");
+    assert_eq!(s.emitter.flush().await.delivered, 1);
+    assert_eq!((s.calls("grant"), s.calls("events-auth")), (1, 1));
+
+    let forgetful = again(Arc::new(Forging {
+        inner: s.fake.hub_connector(),
+        grants: s.grants.clone(),
+        edit: |_| {},
+    }));
+    assert_eq!(forgetful.state().await.relay_device_id(), None);
+}
+
+/// Over real TLS, a reopened connection takes the kept certificate from its
+/// first request on, and no other.
+#[cfg(feature = "reqwest")]
+#[tokio::test]
+async fn a_reopened_connection_takes_only_the_kept_certificate() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cert = rcgen::generate_simple_self_signed(vec!["hub.local".into()]).unwrap();
+    let der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let hash = sha256(&der);
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            if let Ok(mut tls) = acceptor.accept(tcp).await {
+                let _ = tls.read(&mut [0u8; 4096]).await;
+                let answer = b"HTTP/1.1 204 X\r\nConnection: close\r\n\r\n";
+                let _ = tls.write_all(answer).await;
+                let _ = tls.shutdown().await;
+            }
+        }
+    });
+
+    let lan = meros_client::hub::LanHubConnector;
+    let kept = lan.reopen(&hash).unwrap();
+    assert_eq!(kept.certificate(), Some(hash));
+    let ask = || HttpRequest::new("GET", url.clone());
+    assert_eq!(kept.send(ask()).await.unwrap().status, 204);
+    let other = lan.reopen(&"ab".repeat(32)).unwrap();
+    assert!(other.send(ask()).await.unwrap_err().offline());
+    server.abort();
+}

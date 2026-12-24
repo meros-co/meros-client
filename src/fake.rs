@@ -3550,6 +3550,13 @@ impl crate::hub::HubConnector for FakeHubConnector {
             first: Default::default(),
         }))
     }
+
+    fn reopen(&self, certificate: &str) -> Result<Arc<dyn crate::hub::HubConnection>, Error> {
+        Ok(Arc::new(FakeHubConnection {
+            fake: self.0.clone(),
+            first: Arc::new(certificate.to_string().into()),
+        }))
+    }
 }
 
 #[cfg(feature = "channel")]
