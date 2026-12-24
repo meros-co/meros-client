@@ -215,6 +215,9 @@ pub struct FlushReport {
     pub error: Option<Error>,
 }
 
+/// Names the account events are sent for.
+pub(crate) const ACCOUNT_HEADER: &str = "X-Meros-Account";
+
 struct Inner {
     source: Source,
     seq: u64,
@@ -522,11 +525,19 @@ impl Emitter {
         batch: &[Envelope],
     ) -> Result<(u64, u64, u64), Undelivered> {
         let url = format!("{}/v1/events", collector.url.trim_end_matches('/'));
+        let account = collector.token.as_ref().and_then(|t| t.events_account());
         let r = send_as_user(
             self.transport.as_ref(),
             collector.token.as_deref(),
             RetryRule::Any401,
-            |access| with_bearer(HttpRequest::new("POST", url.clone()).json(&batch), access),
+            |access| {
+                let r = HttpRequest::new("POST", url.clone()).json(&batch);
+                let r = match &account {
+                    Some(id) => r.header(ACCOUNT_HEADER, id),
+                    None => r,
+                };
+                with_bearer(r, access)
+            },
         )
         .await?;
         if !r.ok() {

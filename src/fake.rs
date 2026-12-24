@@ -24,8 +24,9 @@ use sha2::{Digest, Sha256};
 
 use crate::Error;
 use crate::cloud::file_hash;
-use crate::events::rfc3339_ms;
+use crate::events::{ACCOUNT_HEADER, rfc3339_ms};
 use crate::http::{BoxFuture, HttpRequest, HttpResponse, Transport, unix_now};
+use crate::instance::RelayUses;
 
 /// Where the fake's signed upload and download URLs point.
 pub const BUCKET_HOST: &str = "bucket.test";
@@ -172,6 +173,11 @@ pub struct FakeState {
     /// Answers of the event collector before it works again, oldest first:
     /// `(status, code, Retry-After seconds)`; an empty code sends no body.
     pub event_refusals: VecDeque<(u16, String, Option<u64>)>,
+    /// Refuses events that name an account (`X-Meros-Account`) with this
+    /// code, such as `forbidden` or `account_inactive`, until cleared.
+    /// Without it, an account other than the user's own or their team's is
+    /// `unknown_account`.
+    pub event_account_refusal: Option<String>,
     /// Every request, in order.
     #[serde(skip)]
     pub requests: Vec<HttpRequest>,
@@ -258,6 +264,9 @@ pub struct FakeState {
     /// The products that may relay instance channels
     /// (`/v1/instance/relay-auth`); their own channels can't be relayed.
     pub relay_products: BTreeSet<String>,
+    /// Refuses every grant at relay-auth with this code, such as
+    /// `different_account` or `not_configured`, until cleared.
+    pub relay_auth_refusal: Option<String>,
     /// A relay on the LAN ([`RELAY_HOST`]), by its device id: found by
     /// [`FakeMeros::relay_finder`] and answering its LAN calls and socket.
     /// None: no relay.
@@ -333,6 +342,7 @@ impl Default for FakeState {
             events: Vec::new(),
             event_batch_cap: 500,
             event_refusals: VecDeque::new(),
+            event_account_refusal: None,
             requests: Vec::new(),
             clock: 1_792_238_400, // 2026-10-17 12:00 UTC
             discovery: true,
@@ -375,6 +385,7 @@ impl Default for FakeState {
             relay_grants: BTreeMap::new(),
             revoked_grants: BTreeSet::new(),
             relay_products: BTreeSet::new(),
+            relay_auth_refusal: None,
             relay_advertised: None,
             relay_up: true,
             relay_joined: BTreeMap::new(),
@@ -2227,7 +2238,18 @@ fn cloud(
                 &body,
             )
         }
-        ("POST", ["v1", "events"]) => ingest(st, &body),
+        ("POST", ["v1", "events"]) => {
+            if let Some(id) = r.header_value(ACCOUNT_HEADER) {
+                let refusal = st.event_account_refusal.clone().or_else(|| {
+                    (id != PERSONAL && st.team.as_deref() != Some(id))
+                        .then(|| "unknown_account".to_string())
+                });
+                if let Some(code) = refusal {
+                    return err(if code == "unknown_account" { 404 } else { 403 }, &code);
+                }
+            }
+            ingest(st, &body)
+        }
         (method, ["v1", "support", product, "tickets", rest @ ..]) => {
             if !st.support_scope {
                 return err(403, "insufficient_scope");
@@ -2587,10 +2609,11 @@ fn channel_auth(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
 }
 
 /// `POST /v1/instance/relay-auth`, as meros.co: a relay's signed call
-/// with `socket_id` and `grants[]`, each grant checked on its own (its
-/// signature, that it names this relay, its expiry, revocation, and that
-/// the instance is known with that key). The fake has no accounts for
-/// relays, so it never answers `different_account`.
+/// with `grants[]` and, to join channels, `socket_id`, each grant checked on
+/// its own (its signature, that it names this relay, its expiry, revocation,
+/// and that the instance is known with that key). The fake has no accounts
+/// for relays, so it answers `different_account` only when
+/// [`FakeState::relay_auth_refusal`] says so.
 fn relay_auth(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
     let fields = r.form_fields();
     let f: HashMap<String, String> = fields.iter().cloned().collect();
@@ -2615,9 +2638,9 @@ fn relay_auth(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
         }
         Err(e) => return e,
     }
-    let relay = f["device_id"].clone();
-    let socket_id = f.get("socket_id").cloned().unwrap_or_default();
-    if !socket_id_ok(&socket_id) {
+    let (relay, relay_pubkey) = (f["device_id"].clone(), f["device_pubkey"].clone());
+    let socket_id = f.get("socket_id").cloned();
+    if socket_id.as_ref().is_some_and(|id| !socket_id_ok(id)) {
         return oauth_err(
             400,
             "invalid_request",
@@ -2639,14 +2662,30 @@ fn relay_auth(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
     let answers: Vec<Value> = grants
         .iter()
         .map(|g| match check_grant(st, g, &relay) {
-            Ok((grant_id, product, device_id)) => {
-                let channel = channel_name(&product, &device_id);
+            Ok(g) if g.uses == RelayUses::Channel && socket_id.is_none() => {
+                json!({"grant_id": g.grant_id, "error": "socket_required",
+                       "error_description": "Refused: socket_required."})
+            }
+            Ok(g) => {
                 st.relay_grants.insert(
-                    grant_id.clone(),
-                    (product.clone(), device_id.clone(), relay.clone()),
+                    g.grant_id.clone(),
+                    (g.product.clone(), g.device_id.clone(), relay.clone()),
                 );
-                json!({"grant_id": grant_id, "product": product, "device_id": device_id,
-                       "auth": channel_signature(&socket_id, &channel), "channel": channel})
+                let mut v = json!({"grant_id": g.grant_id, "product": g.product,
+                    "device_id": g.device_id, "uses": uses_list(g.uses)});
+                if g.uses.covers(RelayUses::Channel)
+                    && let Some(socket_id) = &socket_id
+                {
+                    let channel = channel_name(&g.product, &g.device_id);
+                    v["auth"] = json!(channel_signature(socket_id, &channel));
+                    v["channel"] = json!(channel);
+                }
+                if g.uses.covers(RelayUses::Events) {
+                    let (statement, expires) = relay_statement(&g, &relay, &relay_pubkey);
+                    v["statement"] = json!(statement);
+                    v["statement_expires_at"] = json!(expires);
+                }
+                v
             }
             Err((grant_id, code)) => {
                 let mut v =
@@ -2661,14 +2700,53 @@ fn relay_auth(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
     reply(200, json!({"grants": answers}))
 }
 
-type GrantRefusal = (Option<String>, &'static str);
+/// `uses` as the services list it.
+fn uses_list(uses: RelayUses) -> Vec<&'static str> {
+    uses.as_str().split(',').collect()
+}
 
-/// One relay grant: `(grant_id, product, device_id)`, or the refusal.
-fn check_grant(
+/// meros.co's statement that a relay may take an instance's events, signed
+/// with the product's (the Server) key, and when it expires: with the grant,
+/// or after seven days.
+fn relay_statement(g: &CheckedGrant, relay: &str, relay_pubkey: &str) -> (String, i64) {
+    // Real time, like the members statement.
+    let now = unix_now();
+    let expires = g.expires_at.min(now + 7 * 86_400);
+    let payload = json!({
+        "v": 1, "typ": "relay_statement", "kid": SERVER_KID, "grant_id": g.grant_id,
+        "product": g.product, "device_id": g.device_id, "device_pubkey": g.pubkey,
+        "relay_device_id": relay, "relay_device_pubkey": relay_pubkey,
+        "iat": now, "exp": expires,
+    });
+    (mint(&SERVER_SEED, &payload.to_string()), expires)
+}
+
+type GrantRefusal = (Option<String>, String);
+
+/// A relay grant that passed every check.
+struct CheckedGrant {
+    grant_id: String,
+    product: String,
+    device_id: String,
+    pubkey: String,
+    expires_at: i64,
+    uses: RelayUses,
+}
+
+/// One relay grant, or the refusal.
+fn check_grant(st: &FakeState, body: &str, relay: &str) -> Result<CheckedGrant, GrantRefusal> {
+    let checked = verify_grant(st, body, relay).map_err(|(id, code)| (id, code.to_string()))?;
+    match &st.relay_auth_refusal {
+        Some(code) => Err((Some(checked.grant_id), code.clone())),
+        None => Ok(checked),
+    }
+}
+
+fn verify_grant(
     st: &FakeState,
     body: &str,
     relay: &str,
-) -> Result<(String, String, String), GrantRefusal> {
+) -> Result<CheckedGrant, (Option<String>, &'static str)> {
     let Some((signed, sig)) = body.rsplit_once("&sig=") else {
         return Err((None, "invalid_grant"));
     };
@@ -2698,6 +2776,13 @@ fn check_grant(
     {
         return Err((gid, "invalid_grant"));
     }
+    let uses = match f.get("uses") {
+        None => RelayUses::Channel,
+        Some(u) => match RelayUses::parse(u) {
+            Some(u) => u,
+            None => return Err((gid, "invalid_grant")),
+        },
+    };
     let hash: String = Sha256::digest(signed.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -2748,7 +2833,14 @@ fn check_grant(
     if st.revoked_grants.contains(&grant_id) {
         return Err((gid, "grant_revoked"));
     }
-    Ok((grant_id, product, device_id))
+    Ok(CheckedGrant {
+        grant_id,
+        product,
+        device_id,
+        pubkey,
+        expires_at: expires,
+        uses,
+    })
 }
 
 /// `POST /v1/instance/relay-grant/revoke`, as meros.co: the instance's
@@ -3157,7 +3249,12 @@ fn relay_lan(st: &mut FakeState, r: &HttpRequest, path: &str) -> HttpResponse {
                 );
             }
             match check_grant(st, &body, &relay) {
-                Ok((grant_id, product, device_id)) => {
+                Ok(CheckedGrant {
+                    grant_id,
+                    product,
+                    device_id,
+                    ..
+                }) => {
                     st.relay_grants.insert(
                         grant_id.clone(),
                         (product.clone(), device_id.clone(), relay.clone()),
@@ -3175,7 +3272,7 @@ fn relay_lan(st: &mut FakeState, r: &HttpRequest, path: &str) -> HttpResponse {
                 Err((grant_id, code)) => relay_err(
                     if code == "invalid_grant" { 400 } else { 403 },
                     grant_id.as_deref(),
-                    code,
+                    &code,
                 ),
             }
         }

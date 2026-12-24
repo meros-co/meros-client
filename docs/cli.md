@@ -653,24 +653,46 @@ while the issuer has no channel. Needs only `issuer`. Read-only.
 
 ### `instance.relay_auth`
 
-For a relay: joins the channels of the instances whose grants it holds, for
-one socket of its own. Input: `product` (the relay's), `socket_id` (from its
-own socket's `pusher:connection_established`), `grants` (each grant body,
-exactly as the instance gave it). Sends `POST /v1/instance/relay-auth`,
+For a relay: has the issuer check the grants it holds. That joins the
+instances' channels for one socket of its own, and says whose events it may
+take. Input: `product` (the relay's), `socket_id?` (from its own socket's
+`pusher:connection_established`; needed only to join channels, and left out
+of the call when not given), `grants` (each grant body, exactly as the
+instance gave it). Sends `POST /v1/instance/relay-auth`,
 signed with this state directory's device key, the grants as `grants[0]`,
 `grants[1]`, and so on, and returns the issuer's answer unchanged:
 
 ```json
 {"grants": [{"grant_id": "...", "product": "...", "device_id": "...",
-             "channel": "private-instance....", "auth": "key:hmac"},
+             "uses": ["channel", "events"],
+             "channel": "private-instance....", "auth": "key:hmac",
+             "statement": "...", "statement_expires_at": 1794074800},
             {"grant_id": "...", "error": "grant_expired",
              "error_description": "..."}]}
 ```
 
-One entry per grant, in order. Call it again with every grant after each
+One entry per grant, in order. `channel` and `auth` come for a grant that
+allows the channel, when `socket_id` was sent (without it, a grant that
+allows only the channel is `socket_required`); `statement` and
+`statement_expires_at` for one that allows events. Call it again with every grant after each
 reconnect. Refusals of the whole call: exit 1 `not_a_relay` (403),
 `unknown_device`, `bad_signature`, `invalid_request` (no grants, or more
 than 200), `rate_limited`, `channel_unavailable`.
+
+### `instance.relay.events_sign`
+
+For a relay that takes instances' events: signs the answer that gives an
+instance its events token, so the instance can tell it came from the relay
+its grant names. Input: `for_product` and `for_device_id` (the instance's),
+`grant_id`, `nonce` (from the instance's call), `cert_sha256` (lowercase hex
+SHA-256 of the relay's own certificate, DER), `expires_at` (unix seconds),
+`token_sha256` (lowercase hex SHA-256 of the token; the token itself is never
+given here). Returns `{"sig": "..."}`: base64url Ed25519 with this state
+directory's device key over
+
+`meros-events-auth|1|{for_product}|{for_device_id}|{grant_id}|{nonce}|{cert_sha256}|{expires_at}|{token_sha256}`
+
+A field holding a `|` is refused (exit 3, `bad_input`). Nothing is sent.
 
 ### `instance.message`
 
@@ -908,6 +930,12 @@ locally and passes them on.
   aren't written to its local log.
 - An event that isn't Envelope v1, lacks `id`, `occurred_at` or `type`, or
   is over 64 KiB, is exit 3 (`bad_input`, naming its index).
+- `account_id?` names the account the events are for: it goes as
+  `X-Meros-Account` with every delivery of this call to a `signin`
+  collector, and to no other. The service refuses the batch when the
+  signed-in user can't use that account: `delivery_error.code` is
+  `forbidden`, `account_inactive` or `unknown_account`. Like any batch
+  refused for good, it isn't kept here, so the caller keeps its own copy.
 - Same output as `events.send`; `"flush": false` queues without sending.
 
 ### `events.flush`
@@ -986,6 +1014,7 @@ Useful knobs for `fake.set`:
   follows their content), `devices` (id → pubkey: the instance must be
   known), `channel` (false: no channel in discovery), `revoked_grants`,
   `relay_products` (the products allowed to call `relay-auth`),
+  `relay_auth_refusal` (a code `relay-auth` refuses every grant with),
   `relay_advertised` (a relay device id: a relay on the LAN at
   `relay.fake.test`, which `instance.channel` finds), `relay_up` (false: the
   relay answers `relay_unavailable`), `meros_unreachable` (every call but
@@ -995,7 +1024,8 @@ Useful knobs for `fake.set`:
   `devices_scope` (false refuses with `insufficient_scope`);
 - refusals: `support_rate_limited`, `open_ticket_cap`, `unknown_products`,
   `event_refusals` (the event collector's next answers, each `[status, code,
-  retry_after]`);
+  retry_after]`), `event_account_refusal` (a code events naming an account
+  are refused with);
 - limits: `event_batch_cap`, `file_cap` and `file_quota`.
 
 ## Testing

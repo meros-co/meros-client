@@ -81,6 +81,7 @@ pub const COMMANDS: &[&str] = &[
     "instance.relay.revoke",
     "instance.relay.list",
     "instance.relay_auth",
+    "instance.relay.events_sign",
     "signin.start",
     "signin.poll",
     "signin.status",
@@ -1640,7 +1641,7 @@ impl Ctx {
         }
         if op == "relay_auth" {
             // The relay's own call: nothing to verify, so no keys.
-            let socket_id = self.req("socket_id")?;
+            let socket_id = self.opt("socket_id");
             let grants: Vec<String> = match self.input.get("grants") {
                 Some(Value::Array(a)) if !a.is_empty() => a
                     .iter()
@@ -1660,7 +1661,32 @@ impl Ctx {
                 self.transport.clone(),
                 self.device()?,
             );
-            return client.relay_auth(&socket_id, &grants).await;
+            return client.relay_auth(socket_id.as_deref(), &grants).await;
+        }
+        if op == "relay.events_sign" {
+            // The relay's own signature: nothing to verify or send.
+            let (product, device_id) = (self.req("for_product")?, self.req("for_device_id")?);
+            let (grant_id, nonce) = (self.req("grant_id")?, self.req("nonce")?);
+            let (cert_sha256, token_sha256) = (self.req("cert_sha256")?, self.req("token_sha256")?);
+            let proof = crate::EventsProof {
+                product: &product,
+                device_id: &device_id,
+                grant_id: &grant_id,
+                nonce: &nonce,
+                cert_sha256: &cert_sha256,
+                expires_at: self
+                    .opt_i64("expires_at")?
+                    .ok_or_else(|| bad_input("Missing input field `expires_at`."))?,
+                token_sha256: &token_sha256,
+            };
+            let client = crate::InstanceClient::new(
+                self.issuer().unwrap_or_default(),
+                self.opt("product").unwrap_or_default(),
+                Vec::new(),
+                self.transport.clone(),
+                self.device()?,
+            );
+            return Ok(json!({"sig": client.sign_events_proof(&proof)?}));
         }
         let product = self.req("product")?;
         let keys = self.keys()?;
@@ -1788,9 +1814,20 @@ impl Ctx {
                     .unwrap_or(crate::instance::RELAY_GRANT_MAX_LIFETIME);
                 let held = grants.iter().position(|g| g.relay_device_id == relay);
                 let (grant, made) = match held {
-                    Some(i) if !renew && !grants[i].due(now) => (grants[i].clone(), false),
+                    Some(i)
+                        if !renew
+                            && !grants[i].due(now)
+                            && grants[i].uses.covers(crate::RelayUses::Channel) =>
+                    {
+                        (grants[i].clone(), false)
+                    }
                     _ => {
-                        let g = client.relay_grant(&relay, lifetime)?;
+                        // The relay keeps one grant, so the new one allows
+                        // what the old one did.
+                        let uses = held.map_or(crate::RelayUses::Channel, |i| {
+                            grants[i].uses.with(crate::RelayUses::Channel)
+                        });
+                        let g = client.relay_grant_for(&relay, uses, lifetime)?;
                         grants.retain(|x| x.relay_device_id != relay);
                         grants.push(g.clone());
                         save(&grants)?;
@@ -2850,7 +2887,18 @@ impl Ctx {
             }
             return Ok(json!({"cleared": waiting, "pending": 0}));
         }
-        let collectors = self.collectors().await?;
+        let account = match (op, self.opt("account_id")) {
+            ("relay", Some(id)) => {
+                if !id.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(bad_input(
+                        "`account_id` has no spaces or control characters.",
+                    ));
+                }
+                Some(id)
+            }
+            _ => None,
+        };
+        let collectors = self.collectors(account).await?;
         let emitter = Emitter::open(
             EmitterConfig {
                 dir: state.path("events"),
@@ -2936,8 +2984,9 @@ impl Ctx {
     /// `collectors`: `[{"url": ..., "auth": "signin" | "token" | "none"}]`,
     /// with the collector's own `token` for `token`; default the issuer with
     /// the signed-in session. The token is used from the input only: nothing
-    /// here stores or repeats it.
-    async fn collectors(&self) -> Result<Vec<Collector>, Error> {
+    /// here stores or repeats it. `account` goes with every delivery to a
+    /// `signin` collector.
+    async fn collectors(&self, account: Option<String>) -> Result<Vec<Collector>, Error> {
         let list = match self.input.get("collectors") {
             Some(Value::Array(a)) => a.clone(),
             None | Some(Value::Null) => vec![json!({"url": self.issuer()?, "auth": "signin"})],
@@ -2953,7 +3002,13 @@ impl Ctx {
                 .as_str()
                 .unwrap_or("signin")
             {
-                "signin" => Some(self.signed_in().await?),
+                "signin" => {
+                    let auth = self.signed_in().await?;
+                    Some(match &account {
+                        Some(id) => Arc::new(ForAccount(auth, id.clone())),
+                        None => auth,
+                    })
+                }
                 "token" => {
                     let token = c["token"]
                             .as_str()
@@ -2973,6 +3028,19 @@ impl Ctx {
             out.push(Collector { url, token });
         }
         Ok(out)
+    }
+}
+
+/// The signed-in user's token, for events sent for one of their accounts.
+struct ForAccount(Arc<MerosAuth>, String);
+
+impl AccessTokenSource for ForAccount {
+    fn access_token(&self, force: bool) -> BoxFuture<'_, Result<String, Error>> {
+        Box::pin(self.0.access_token(force))
+    }
+
+    fn events_account(&self) -> Option<String> {
+        Some(self.1.clone())
     }
 }
 

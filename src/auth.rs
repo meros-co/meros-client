@@ -71,6 +71,13 @@ impl TokenStore for MemoryTokenStore {
 /// `force` asks for a new one after the server refused the last.
 pub trait AccessTokenSource: Send + Sync {
     fn access_token(&self, force: bool) -> BoxFuture<'_, Result<String, Error>>;
+
+    /// The account the user acts for, when events delivered with this token
+    /// name one (`X-Meros-Account`): the service refuses them unless the
+    /// user is in it.
+    fn events_account(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A PKCE verifier and its S256 challenge (RFC 7636).

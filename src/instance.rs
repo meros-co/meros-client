@@ -271,6 +271,55 @@ pub const RELAY_GRANT_RENEW_BEFORE: i64 = 7 * 86_400;
 /// `/v1/instance/relay-auth`.
 pub const RELAY_GRANT_PATH: &str = "/v1/instance/relay-grant";
 
+/// What a relay grant allows: the form's `uses`, exactly as spelled here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RelayUses {
+    /// Joining the instance's channel. A grant that says nothing means this.
+    #[default]
+    #[serde(rename = "channel")]
+    Channel,
+    /// Taking the instance's events.
+    #[serde(rename = "events")]
+    Events,
+    #[serde(rename = "channel,events")]
+    ChannelAndEvents,
+}
+
+impl RelayUses {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RelayUses::Channel => "channel",
+            RelayUses::Events => "events",
+            RelayUses::ChannelAndEvents => "channel,events",
+        }
+    }
+
+    /// From a grant's `uses`; None for anything but the three values.
+    pub fn parse(s: &str) -> Option<RelayUses> {
+        [
+            RelayUses::Channel,
+            RelayUses::Events,
+            RelayUses::ChannelAndEvents,
+        ]
+        .into_iter()
+        .find(|u| u.as_str() == s)
+    }
+
+    /// Whether it allows everything `other` does.
+    pub fn covers(self, other: RelayUses) -> bool {
+        self == RelayUses::ChannelAndEvents || self == other
+    }
+
+    /// What allows both.
+    pub fn with(self, other: RelayUses) -> RelayUses {
+        if self == other {
+            self
+        } else {
+            RelayUses::ChannelAndEvents
+        }
+    }
+}
+
 /// A relay grant: the instance's own signed form body letting one relay
 /// (by its device id) join the instance's channel for it.
 /// Passed to the relay unchanged.
@@ -281,6 +330,9 @@ pub struct RelayGrant {
     /// When it was signed (its `ts`), unix seconds.
     pub issued_at: i64,
     pub expires_at: i64,
+    /// What it allows.
+    #[serde(default)]
+    pub uses: RelayUses,
     /// The signed form body, `sig` last.
     pub body: String,
 }
@@ -295,6 +347,54 @@ impl RelayGrant {
     /// Whether it is due for renewal at `now`.
     pub fn due(&self, now: i64) -> bool {
         now >= self.renew_at()
+    }
+}
+
+/// What a relay signs with its device key when it gives an instance an
+/// events token, so the instance knows the token came from the relay its
+/// grant names, over a connection nobody else ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventsProof<'a> {
+    /// The instance's product and device id.
+    pub product: &'a str,
+    pub device_id: &'a str,
+    pub grant_id: &'a str,
+    /// The nonce of the instance's call.
+    pub nonce: &'a str,
+    /// Lowercase hex SHA-256 of the relay's own certificate (DER).
+    pub cert_sha256: &'a str,
+    /// When the token expires, unix seconds.
+    pub expires_at: i64,
+    /// Lowercase hex SHA-256 of the token.
+    pub token_sha256: &'a str,
+}
+
+impl EventsProof<'_> {
+    /// The string signed, its fields joined with `|`; the reason when a
+    /// field holds one itself, which would make it ambiguous.
+    pub fn message(&self) -> Result<String, String> {
+        for (name, value) in [
+            ("product", self.product),
+            ("device_id", self.device_id),
+            ("grant_id", self.grant_id),
+            ("nonce", self.nonce),
+            ("cert_sha256", self.cert_sha256),
+            ("token_sha256", self.token_sha256),
+        ] {
+            if value.contains('|') {
+                return Err(format!("{name} can't contain `|`"));
+            }
+        }
+        Ok(format!(
+            "meros-events-auth|1|{}|{}|{}|{}|{}|{}|{}",
+            self.product,
+            self.device_id,
+            self.grant_id,
+            self.nonce,
+            self.cert_sha256,
+            self.expires_at,
+            self.token_sha256
+        ))
     }
 }
 
@@ -503,8 +603,21 @@ impl InstanceClient {
 
     /// Makes a relay grant for the relay with device id `relay_device_id`
     /// (the `id` in its mDNS TXT record), lasting `lifetime` seconds (at most 30
-    /// days). Signed here; nothing is sent.
+    /// days). Signed here; nothing is sent. It allows the channel; see
+    /// [`relay_grant_for`](Self::relay_grant_for).
     pub fn relay_grant(&self, relay_device_id: &str, lifetime: i64) -> Result<RelayGrant, Error> {
+        self.relay_grant_for(relay_device_id, RelayUses::Channel, lifetime)
+    }
+
+    /// [`relay_grant`](Self::relay_grant) for `uses`. A relay keeps one
+    /// grant of an instance, so one grant has to allow everything the
+    /// instance uses that relay for.
+    pub fn relay_grant_for(
+        &self,
+        relay_device_id: &str,
+        uses: RelayUses,
+        lifetime: i64,
+    ) -> Result<RelayGrant, Error> {
         if relay_device_id.is_empty() {
             return Err(Error::new(
                 None,
@@ -517,16 +630,21 @@ impl InstanceClient {
         let grant_id = crate::device::nonce();
         let nonce = crate::device::nonce();
         let expires = expires_at.to_string();
+        let mut fields = vec![
+            ("product", self.product.as_str()),
+            ("relay_device_id", relay_device_id),
+            ("grant_id", grant_id.as_str()),
+            ("expires_at", expires.as_str()),
+            ("nonce", nonce.as_str()),
+        ];
+        // A grant without `uses` allows the channel.
+        if uses != RelayUses::Channel {
+            fields.push(("uses", uses.as_str()));
+        }
         let request = crate::device::signed_form(
             self.device.as_ref(),
             &self.endpoint(RELAY_GRANT_PATH),
-            &[
-                ("product", self.product.as_str()),
-                ("relay_device_id", relay_device_id),
-                ("grant_id", grant_id.as_str()),
-                ("expires_at", expires.as_str()),
-                ("nonce", nonce.as_str()),
-            ],
+            &fields,
             now,
         )?;
         Ok(RelayGrant {
@@ -534,6 +652,7 @@ impl InstanceClient {
             relay_device_id: relay_device_id.to_string(),
             issued_at: now,
             expires_at,
+            uses,
             body: String::from_utf8(request.body).unwrap_or_default(),
         })
     }
@@ -587,16 +706,22 @@ impl InstanceClient {
     /// is the relay's): one socket joins the channels of every instance
     /// whose grant it holds. `grants` are the bodies exactly as the
     /// instances signed them, sent as `grants[0]`, `grants[1]`, and so on.
+    /// `socket_id` is needed only to join channels; None leaves it out.
     /// The answer is meros.co's, unchanged: `{"grants": [...]}`, one entry
-    /// per grant in order, `{grant_id, product, device_id, channel, auth}` or
+    /// per grant in order: `{grant_id, product, device_id, uses}` with
+    /// `channel` and `auth` for the channel, and `statement` and
+    /// `statement_expires_at` for events; or
     /// `{grant_id?, error, error_description}`.
-    pub async fn relay_auth(
+    pub async fn relay_auth<'a>(
         &self,
-        socket_id: &str,
+        socket_id: impl Into<Option<&'a str>>,
         grants: &[String],
     ) -> Result<serde_json::Value, Error> {
         let keys: Vec<String> = (0..grants.len()).map(|i| format!("grants[{i}]")).collect();
-        let mut fields = vec![("socket_id", socket_id)];
+        let mut fields: Vec<(&str, &str)> = Vec::new();
+        if let Some(id) = socket_id.into() {
+            fields.push(("socket_id", id));
+        }
         fields.extend(
             keys.iter()
                 .map(String::as_str)
@@ -604,6 +729,23 @@ impl InstanceClient {
         );
         self.call(&self.endpoint("/v1/instance/relay-auth"), &fields)
             .await
+    }
+
+    /// Signs, for a relay (this client's device is the relay's), that it
+    /// gave an instance an events token on a connection with its own
+    /// certificate: base64url Ed25519 over [`EventsProof::message`].
+    pub fn sign_events_proof(&self, proof: &EventsProof) -> Result<String, Error> {
+        let message = proof
+            .message()
+            .map_err(|e| Error::new(None, "bad_input", e))?;
+        self.device.identity().ok_or_else(Error::no_identity)?;
+        self.device.sign_message(&message).ok_or_else(|| {
+            Error::new(
+                None,
+                "device_unavailable",
+                "This device's key can't sign these requests.",
+            )
+        })
     }
 
     /// Hands a relay this instance's grant (`POST {relay}/grant`, the body

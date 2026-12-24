@@ -2215,7 +2215,10 @@ async fn a_collector_that_is_down_costs_the_other_nothing() {
     // A token the collector refuses isn't repeated, and the event waits.
     let out = send(Some("example-app.token.wrong"), "a-wrong-secret").await;
     assert_eq!(out["delivery_error"]["code"], "invalid_token");
-    assert_eq!(out["delivery_error"]["message"], "Unknown: application/json Bearer ***");
+    assert_eq!(
+        out["delivery_error"]["message"],
+        "Unknown: application/json Bearer ***"
+    );
     assert_eq!(out["pending"], 1);
     assert_eq!(kinds(&cloud()).len(), 4);
 
@@ -2827,5 +2830,211 @@ async fn the_instance_channel_goes_through_the_relay_when_one_is_found() {
     assert_eq!(
         (first["event"].clone(), first["relay"].clone()),
         (json!("connected"), Value::Null)
+    );
+}
+
+/// A relay's side of taking events: no socket needed, and each grant's
+/// entry comes back as the issuer gave it.
+#[tokio::test]
+async fn relay_auth_without_a_socket_returns_the_statement_for_events() {
+    use meros_client::testing::TestDevice;
+    use meros_client::{DeviceSigner, InstanceClient, RelayUses};
+    let env = Env::new();
+    let me = env.ok("device.identity", json!({})).await;
+    let device = Arc::new(TestDevice::new("rack-1"));
+    {
+        let mut st = env.fake.state();
+        st.devices.insert(
+            me["device_id"].as_str().unwrap().into(),
+            me["pubkey"].as_str().unwrap().into(),
+        );
+        st.devices
+            .insert("rack-1".into(), device.identity().unwrap().pubkey);
+        st.relay_products.insert("example-app".into());
+    }
+    let instance = InstanceClient::new(
+        ISSUER,
+        "other-app",
+        Vec::new(),
+        env.fake.clone(),
+        device.clone(),
+    );
+    let relay = me["device_id"].as_str().unwrap();
+    let grant = |uses| {
+        instance
+            .relay_grant_for(relay, uses, 30 * 86_400)
+            .unwrap()
+            .body
+    };
+    let all = [
+        grant(RelayUses::Channel),
+        grant(RelayUses::Events),
+        grant(RelayUses::ChannelAndEvents),
+    ];
+
+    let a = env.ok("instance.relay_auth", json!({"grants": all})).await;
+    let sent = env.fake.requests_to("/v1/instance/relay-auth");
+    assert!(sent[0].form_fields().iter().all(|(k, _)| k != "socket_id"));
+    let g = a["grants"].as_array().unwrap();
+    assert_eq!(g[0]["error"], "socket_required");
+    assert_eq!(g[1]["uses"], json!(["events"]));
+    assert_eq!(g[2]["uses"], json!(["channel", "events"]));
+    for e in &g[1..] {
+        assert!(e["statement"].as_str().unwrap().contains('.'));
+        assert!(e["statement_expires_at"].is_i64());
+        assert!(e["channel"].is_null() && e["auth"].is_null());
+    }
+
+    // With a socket, the channel's authorization is there too.
+    let a = env
+        .ok(
+            "instance.relay_auth",
+            json!({"grants": all, "socket_id": "12.34"}),
+        )
+        .await;
+    let g = a["grants"].as_array().unwrap();
+    assert!(g[0]["auth"].is_string() && g[0]["statement"].is_null());
+    assert!(g[1]["auth"].is_null() && g[1]["statement"].is_string());
+    assert!(g[2]["auth"].is_string() && g[2]["statement"].is_string());
+
+    // The issuer's refusals come back unchanged.
+    for code in ["different_account", "not_configured", "unknown_device"] {
+        env.fake.state().relay_auth_refusal = Some(code.into());
+        let a = env
+            .ok("instance.relay_auth", json!({"grants": [all[1]]}))
+            .await;
+        assert_eq!(a["grants"][0]["error"], code);
+        assert!(a["grants"][0]["statement"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn events_sign_builds_the_string_itself_and_refuses_a_separator() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let env = Env::new();
+    let me = env.ok("device.identity", json!({})).await;
+    let input = json!({"for_product": "other-app", "for_device_id": "rack-1",
+        "grant_id": "g-1", "nonce": "n-1", "cert_sha256": "aa", "expires_at": 1_800_000_000,
+        "token_sha256": "bb"});
+    let sig = env.ok("instance.relay.events_sign", input.clone()).await["sig"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let key: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(me["pubkey"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    VerifyingKey::from_bytes(&key)
+        .unwrap()
+        .verify(
+            b"meros-events-auth|1|other-app|rack-1|g-1|n-1|aa|1800000000|bb",
+            &Signature::from_slice(&URL_SAFE_NO_PAD.decode(sig).unwrap()).unwrap(),
+        )
+        .unwrap();
+    assert!(env.fake.state().requests.is_empty(), "nothing is sent");
+
+    for field in [
+        "for_product",
+        "for_device_id",
+        "grant_id",
+        "nonce",
+        "cert_sha256",
+        "token_sha256",
+    ] {
+        let mut bad = input.clone();
+        bad[field] = json!("a|b");
+        assert_eq!(
+            env.refused("instance.relay.events_sign", bad).await,
+            (exit::USAGE, "bad_input".into()),
+            "{field}"
+        );
+    }
+    for field in ["for_product", "expires_at", "token_sha256"] {
+        let mut bad = input.clone();
+        bad[field] = Value::Null;
+        assert_eq!(
+            env.refused("instance.relay.events_sign", bad).await,
+            (exit::USAGE, "bad_input".into()),
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn relayed_events_name_the_account_only_to_a_signed_in_collector() {
+    let env = Env::new();
+    env.sign_in().await;
+    let event = |id: &str| {
+        json!([{"envelope": 1, "id": id, "occurred_at": "2026-10-30T20:01:02.003Z", "seq": 1,
+            "source": {"product": "other-app", "version": "3.1.0", "instance": "abcd1234ef567890"},
+            "type": "other-app.channel.muted", "severity": "notice"}])
+    };
+    let accounts = || -> Vec<Option<String>> {
+        env.fake
+            .requests_to("/v1/events")
+            .iter()
+            .map(|r| r.header_value("X-Meros-Account").map(str::to_string))
+            .collect()
+    };
+    let collectors = json!([
+        {"url": ISSUER, "auth": "signin"},
+        {"url": "https://local.example.test", "auth": "none"},
+    ]);
+    env.fake.state().team = Some("acct-team".into());
+    env.ok(
+        "events.relay",
+        json!({"events": event("01A"), "account_id": "acct-team", "collectors": collectors}),
+    )
+    .await;
+    assert_eq!(accounts(), [Some("acct-team".into()), None]);
+    assert_eq!(env.fake.state().events.len(), 1);
+
+    // Without it, and for the app's own events, no account is named.
+    env.ok("events.relay", json!({"events": event("01B")}))
+        .await;
+    env.ok(
+        "events.send",
+        json!({"events": [{"type": "example-app.a.b"}], "account_id": "acct-team"}),
+    )
+    .await;
+    assert_eq!(accounts()[2..], [None, None]);
+
+    // The account's refusals keep their codes, and nothing is stored.
+    let stored = env.fake.state().events.len();
+    for (refusal, account, code, status) in [
+        (None, "acct-nobody", "unknown_account", 404),
+        (Some("forbidden"), "acct-team", "forbidden", 403),
+        (
+            Some("account_inactive"),
+            "acct-team",
+            "account_inactive",
+            403,
+        ),
+        (Some("unknown_account"), "acct-team", "unknown_account", 404),
+    ] {
+        env.fake.state().event_account_refusal = refusal.map(str::to_string);
+        env.ok("events.clear", json!({})).await;
+        let out = env
+            .ok(
+                "events.relay",
+                json!({"events": event("01C"), "account_id": account}),
+            )
+            .await;
+        assert_eq!((&out["failed"], &out["delivered"]), (&json!(1), &json!(0)));
+        assert_eq!(out["delivery_error"]["code"], code);
+        assert_eq!(out["delivery_error"]["status"], status);
+    }
+    assert_eq!(env.fake.state().events.len(), stored);
+
+    assert_eq!(
+        env.refused(
+            "events.relay",
+            json!({"events": event("01D"), "account_id": "a\r\nb"})
+        )
+        .await,
+        (exit::USAGE, "bad_input".into())
     );
 }
