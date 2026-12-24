@@ -18,7 +18,27 @@ const USAGE: &str = "usage: meros-client <command> [--input <file>]
 Reads the command's input as one JSON object from stdin (or the file) and
 prints one JSON object. See docs/cli.md.";
 
+/// This crate's own warnings and errors, on stderr.
+struct Stderr;
+
+impl log::Log for Stderr {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn && m.target().starts_with("meros_client")
+    }
+
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("{}: {}", r.level(), r.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() {
+    if log::set_logger(&Stderr).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (code, output) = match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => {

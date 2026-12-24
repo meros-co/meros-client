@@ -607,10 +607,23 @@ impl Emitter {
             },
         };
         if !r.ok() {
+            let error = Error::from_response(&r);
+            if error.code == "wrong_product" {
+                let mut products: Vec<&str> =
+                    batch.iter().map(|e| e.source.product.as_str()).collect();
+                products.sort_unstable();
+                products.dedup();
+                log::error!(
+                    "{} events were refused for good and are lost: the token they were sent \
+                     with is for another product than theirs, {products:?} (wrong_product). \
+                     The app is set up wrong: check the product and its token.",
+                    batch.len()
+                );
+            }
             // Only the collector's own answer refuses a batch for good; a
             // refused token renewal, above, is about the session.
             return Err(Undelivered {
-                error: Error::from_response(&r),
+                error,
                 for_good: (400..500).contains(&r.status) && ![401, 408, 429].contains(&r.status),
             });
         }

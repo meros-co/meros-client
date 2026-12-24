@@ -1168,6 +1168,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "keyring",
+ "log",
  "mdns-sd",
  "meros-entitlement",
  "rand 0.9.5",
