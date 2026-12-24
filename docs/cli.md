@@ -91,7 +91,7 @@ settings on every call, and add the command's own fields.
 | `app_name`, `app_version` | licensing, events | Used in the default device name and reported to the service |
 | `client_id`, `scopes` | sign-in | The product's public OAuth client for people and the scopes it asks for (array or space-separated string). Refresh tokens need `offline_access` |
 | `server_client_id` | server sign-in | A server product's client for the instance itself, the only one allowed `licenses:activate` (see Clients and sessions) |
-| `keys` | licensing | The product's signing keys, `{"kid": "base64url Ed25519 public key"}`. Statements and tokens are verified against them before they're stored or reported |
+| `keys` | licensing, events with a local hub | The product's signing keys, `{"kid": "base64url Ed25519 public key"}`. Statements and tokens are verified against them before they're stored or reported |
 | `device_base_url` | device licensing, device support | The product's device base. Default `{issuer}/app/{product}`, where Meros serves both |
 | `model`, `device_name` | licensing | How the device appears on the service. `model` defaults to the OS and architecture |
 | `account_id` | cloud, server login | A team account; omitted means the user's default |
@@ -113,6 +113,7 @@ settings on every call, and add the command's own fields.
 | `members.json` | The last good members statement (Cloud-managed users) and its version |
 | `key-source.json` | Which key source the state directory was set up with (see Sealing with the OS keychain); nothing secret |
 | `license.json` | The device entitlement token |
+| `events-hub.json` | The local hub `events.configure` chose, and where the event commands stand with it: its address, certificate and short-lived events token, or until when it is left alone |
 | `events/` | The local event log, the install's identity, and undelivered events (`outbox.json`) |
 | `cache/` | The last entitlements answer (per session) and the latest copy of each pack, for offline use. A session's entries are cleared when it signs out |
 | `lock` | Held for the length of each call |
@@ -872,6 +873,51 @@ file tickets with `via: account`, as the signed-in user.
 
 Meros Event Envelope v1, logged in `events/` and delivered to collectors.
 
+### `events.configure`
+
+Sends the app's events to a local hub, a server of the user's own on the LAN,
+while there is one, and to the cloud otherwise. Call it once, when the user
+chooses; it's kept in the state directory, and `events.send` and
+`events.flush` follow it from then on. Without it they work as described
+below, with no hub.
+
+- Input: `hub`:
+  - `"auto"` finds the hub on the LAN (DNS-SD `_meros-relay._tcp`, up to 3
+    seconds, only when there is something to send and no hub is known);
+  - `{"id", "host", "port"?, "path"?}` uses that hub without looking: `id`
+    is the relay's device id, `port` defaults to 443 and `path` to
+    `/relay/v1`;
+  - `"off"` (or null) goes back to no hub.
+- Returns `{hub}`. Without `hub` it changes nothing and returns the choice.
+- Needs `product` and `keys`, the product's signing keys: a hub gets events
+  only once it proves, with them, that it is in the same account.
+- Choosing again, even the same hub, forgets the token and any wait, so the
+  next delivery looks for the hub at once.
+
+With a hub configured:
+
+- Every batch goes to one place: the hub, or, while it is away (not found,
+  not reached, `5xx`, refusing this instance or failing a check), the cloud.
+  An away hub is left alone for five minutes, then tried again. `429` from
+  the hub keeps the batch for it. The queue is the same either way, and
+  events keep their ids and sequence numbers.
+- The cloud is the call's `collectors`: at most one, by default the issuer
+  with the session. `[]` means no cloud: events wait for the hub. One with
+  `auth` `token` is refused (exit 3), as an endpoint with its own token never
+  has a fallback; turn the hub off to use it. With nobody signed in, events
+  still go to the hub, and those it doesn't take wait, with
+  `delivery_error.code` `no_sign_in`.
+- The helper starts afresh for each call, so what it knows of the hub is kept
+  in `events-hub.json`, sealed like every other file when there is a key:
+  the next call goes on with the same token, to the same certificate only,
+  and with what is left of the five minutes. Give the same `state_dir`,
+  `product` and `keys` in every call.
+- `events.send` and `events.flush` also return `hub: {relay_device_id,
+  away}`. `away` is null, or `{until, code, message, status}` while events
+  go to the cloud: why, and until when (unix seconds).
+- `events.relay` is refused (exit 3): a hub takes only this product's own
+  events. So is configuring a hub while other products' events wait here.
+
 ### `events.send`
 
 Input: `events`, an array of:
@@ -915,6 +961,9 @@ else its refusal.
   again, so it is dropped: `refused` counts its events, and a
   `{product}.events.dropped` event reports them. Events queued behind it go
   with the next delivery.
+- `wrong_product` (403) is one of those, and means a wrong setup: the token
+  belongs to another product than the events. The helper also says so on
+  stderr.
 
 ### `events.relay`
 

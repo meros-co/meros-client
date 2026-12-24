@@ -3038,3 +3038,288 @@ async fn relayed_events_name_the_account_only_to_a_signed_in_collector() {
         (exit::USAGE, "bad_input".into())
     );
 }
+
+/// A fake service in a state directory with a local hub on the LAN, each call
+/// a helper process of its own.
+struct HubCalls {
+    base: Value,
+    dir: tempfile::TempDir,
+}
+
+impl HubCalls {
+    async fn new() -> HubCalls {
+        let dir = tempfile::tempdir().unwrap();
+        let h = HubCalls {
+            base: json!({
+                "state_dir": dir.path().join("state").to_str().unwrap(),
+                "issuer": "fake:",
+                "product": "example-app",
+                "client_id": "client-1",
+                "scopes": ["openid", "offline_access"],
+                "keys": {SERVER_KID: server_keys()[0].1},
+            }),
+            dir,
+        };
+        let me = h.ok("device.identity", json!({})).await;
+        let id = me["device_id"].as_str().unwrap();
+        h.set(json!({
+            "devices": {id: me["pubkey"]},
+            "relay_advertised": "relay-1",
+            "relay_takes_events": true,
+        }))
+        .await;
+        h
+    }
+
+    async fn run(&self, command: &str, extra: Value) -> Outcome {
+        let mut input = self.base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        cli::run(command, input, FakeMeros::new()).await
+    }
+
+    async fn ok(&self, command: &str, extra: Value) -> Value {
+        let o = self.run(command, extra).await;
+        assert_eq!(o.exit, exit::OK, "{command}: {}", o.output);
+        o.output
+    }
+
+    async fn refused(&self, command: &str, extra: Value) {
+        let o = self.run(command, extra).await;
+        assert_eq!(o.exit, exit::USAGE, "{command}: {}", o.output);
+    }
+
+    async fn set(&self, patch: Value) {
+        self.ok("fake.set", json!({"patch": patch})).await;
+    }
+
+    async fn sign_in(&self) {
+        let start = self.ok("signin.start", json!({})).await;
+        self.ok(
+            "fake.approve_device",
+            json!({"user_code": start["user_code"]}),
+        )
+        .await;
+        self.ok("signin.poll", json!({})).await;
+    }
+
+    async fn send(&self, kind: &str) -> Value {
+        let events = json!([{"type": format!("example-app.{kind}")}]);
+        self.ok("events.send", json!({"events": events})).await
+    }
+
+    /// What arrived at the hub and at the cloud, as `type:seq`.
+    async fn arrived(&self) -> (Vec<String>, Vec<String>) {
+        let st = self.ok("fake.state", json!({})).await["state"].clone();
+        let list = |k: &str| -> Vec<String> {
+            let events = st[k].as_array().unwrap().iter();
+            events
+                .map(|e| format!("{}:{}", e["type"].as_str().unwrap(), e["seq"]))
+                .collect()
+        };
+        (list("relay_ingested"), list("events"))
+    }
+
+    async fn tokens_given(&self) -> usize {
+        let st = self.ok("fake.state", json!({})).await;
+        let tokens = &st["state"]["relay_event_tokens"];
+        tokens.as_object().unwrap().len()
+    }
+
+    fn file(&self) -> std::path::PathBuf {
+        self.dir.path().join("state/events-hub.json")
+    }
+
+    fn kept(&self) -> Value {
+        serde_json::from_slice(&std::fs::read(self.file()).unwrap()).unwrap()
+    }
+
+    fn keep(&self, v: &Value) {
+        std::fs::write(self.file(), v.to_string()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_configured_hub_gets_the_events_with_one_token_across_calls() {
+    let h = HubCalls::new().await;
+    assert_eq!(h.ok("events.configure", json!({})).await["hub"], "off");
+    h.ok("events.configure", json!({"hub": "auto"})).await;
+    assert_eq!(h.ok("events.configure", json!({})).await["hub"], "auto");
+
+    // Nobody is signed in: the hub needs no sign-in.
+    let sent = h.send("a.one").await;
+    assert_eq!(
+        (&sent["delivered"], &sent["pending"]),
+        (&json!(1), &json!(0))
+    );
+    assert_eq!(
+        sent["hub"],
+        json!({"relay_device_id": "relay-1", "away": null})
+    );
+    let token = h.kept()["kept"]["session"]["token"][1].clone();
+    assert!(!sent.to_string().contains(token.as_str().unwrap()));
+    h.send("a.two").await;
+    let (hub, cloud) = h.arrived().await;
+    assert_eq!(hub, ["example-app.a.one:1", "example-app.a.two:2"]);
+    assert!(cloud.is_empty());
+    assert_eq!(h.tokens_given().await, 1);
+    assert_eq!(h.kept()["kept"]["session"]["token"][1], token);
+
+    // An expired token is renewed on the certificate kept.
+    let mut kept = h.kept();
+    kept["kept"]["session"]["token"][2] = json!(1);
+    h.keep(&kept);
+    assert_eq!(h.send("a.three").await["delivered"], 1);
+    assert_eq!(h.tokens_given().await, 2);
+    let grants = h.ok("instance.relay.list", json!({})).await;
+    assert_eq!(grants["grants"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_away_hub_is_left_alone_between_calls_and_then_tried_again() {
+    let h = HubCalls::new().await;
+    h.sign_in().await;
+    h.ok("events.configure", json!({"hub": "auto"})).await;
+    h.set(json!({"relay_unreachable": true})).await;
+    let sent = h.send("a.one").await;
+    assert_eq!(sent["delivered"], 1);
+    assert_eq!(sent["hub"]["away"]["code"], "network");
+    let until = sent["hub"]["away"]["until"].as_i64().unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    assert!((now + 290..=now + 301).contains(&until), "{until} at {now}");
+
+    // Back, but not tried before the five minutes are over.
+    h.set(json!({"relay_unreachable": false})).await;
+    let sent = h.send("a.two").await;
+    let still = sent["hub"]["away"]["until"].as_i64().unwrap();
+    assert!((until - 1..=until + 1).contains(&still), "{still}, {until}");
+    let mut kept = h.kept();
+    kept["kept"]["away"]["until"] = json!(now - 1);
+    h.keep(&kept);
+    let sent = h.send("a.three").await;
+    assert_eq!(
+        sent["hub"],
+        json!({"relay_device_id": "relay-1", "away": null})
+    );
+    let (hub, cloud) = h.arrived().await;
+    assert_eq!(hub, ["example-app.a.three:3"]);
+    assert_eq!(cloud, ["example-app.a.one:1", "example-app.a.two:2"]);
+
+    // Choosing again ends a wait at once, and off is no hub at all.
+    h.set(json!({"relay_unreachable": true})).await;
+    h.send("a.four").await;
+    h.set(json!({"relay_unreachable": false})).await;
+    h.ok("events.configure", json!({"hub": "auto"})).await;
+    h.send("a.five").await;
+    h.ok("events.configure", json!({"hub": "off"})).await;
+    assert!(!h.file().exists());
+    assert!(h.send("a.six").await.get("hub").is_none());
+    let (hub, cloud) = h.arrived().await;
+    assert_eq!(hub, ["example-app.a.three:3", "example-app.a.five:5"]);
+    assert_eq!(cloud[2..], ["example-app.a.four:4", "example-app.a.six:6"]);
+}
+
+#[tokio::test]
+async fn with_no_hub_and_no_cloud_events_wait_for_whichever_comes_first() {
+    let h = HubCalls::new().await;
+    h.ok("events.configure", json!({"hub": "auto"})).await;
+    h.set(json!({"relay_unreachable": true})).await;
+    let sent = h.send("a.one").await;
+    assert_eq!(sent["pending"], 1);
+    assert_eq!(sent["delivery_error"]["code"], "no_sign_in");
+    let none = h.ok("events.flush", json!({"collectors": []})).await;
+    assert_eq!(none["pending"], 1);
+    assert_eq!(none["delivery_error"]["code"], "network");
+    h.sign_in().await;
+    assert_eq!(h.ok("events.flush", json!({})).await["delivered"], 1);
+    assert_eq!(h.arrived().await.1, ["example-app.a.one:1"]);
+}
+
+/// The token goes only to the certificate it was given on, whichever process
+/// sends it.
+#[tokio::test]
+async fn a_kept_token_never_goes_to_another_certificate() {
+    let h = HubCalls::new().await;
+    h.ok("events.configure", json!({"hub": "auto"})).await;
+    h.send("a.one").await;
+    let before = h.kept()["kept"]["session"].clone();
+    h.set(json!({"relay_certificate": "ab".repeat(32)})).await;
+    assert_eq!(h.send("a.two").await["delivered"], 1);
+    let after = h.kept()["kept"]["session"].clone();
+    assert_eq!(after["certificate"], "ab".repeat(32));
+    assert_ne!(after["token"][1], before["token"][1]);
+    assert_eq!(h.tokens_given().await, 2);
+}
+
+#[tokio::test]
+async fn a_named_hub_isnt_searched_for_and_what_doesnt_fit_a_hub_is_refused() {
+    let h = HubCalls::new().await;
+    for bad in [
+        json!("on"),
+        json!({"host": "10.0.0.2"}),
+        json!({"id": "relay-1", "host": "10.0.0.2", "port": 70000}),
+    ] {
+        h.refused("events.configure", json!({"hub": bad})).await;
+    }
+    h.refused("events.configure", json!({"hub": "auto", "keys": {}}))
+        .await;
+    assert!(!h.file().exists());
+
+    // The hub named, not the one a search would find.
+    for (id, takes) in [("relay-2", false), ("relay-1", true)] {
+        h.ok(
+            "events.configure",
+            json!({"hub": {"id": id, "host": "relay.fake.test"}}),
+        )
+        .await;
+        let sent = h.send("a.one").await;
+        assert_eq!(sent["hub"]["away"].is_null(), takes, "{sent}");
+    }
+    assert_eq!(h.arrived().await.0.len(), 2);
+
+    let own = json!([{"url": "https://events.example.test", "auth": "token", "token": "t"}]);
+    h.refused("events.flush", json!({"collectors": own})).await;
+    let two = json!([{"url": "https://a.test"}, {"url": "https://b.test"}]);
+    h.refused("events.flush", json!({"collectors": two})).await;
+
+    // Another product's events never go to the hub.
+    let other = json!([{
+        "envelope": 1, "id": "01JBX6YQ3Z8N4E2R7T5W9K0M1P", "occurred_at": "2026-10-30T19:42:07Z",
+        "source": {"product": "other-app", "version": "1", "instance": "i1"},
+        "type": "other-app.a.one", "severity": "info",
+    }]);
+    h.refused("events.relay", json!({"events": other})).await;
+    h.ok("events.configure", json!({"hub": "off"})).await;
+    h.sign_in().await;
+    h.ok("events.relay", json!({"events": other, "flush": false}))
+        .await;
+    h.refused("events.configure", json!({"hub": "auto"})).await;
+    assert_eq!(h.ok("events.clear", json!({})).await["cleared"], 1);
+    h.ok("events.configure", json!({"hub": "auto"})).await;
+}
+
+/// A token for another product is a wrong setup: the batch is dropped, and
+/// the helper says so on stderr.
+#[tokio::test]
+async fn a_token_for_another_product_is_said_aloud() {
+    let h = HubCalls::new().await;
+    h.ok("events.configure", json!({"hub": "auto"})).await;
+    h.set(json!({"relay_refusals": [["events", 403, "wrong_product", null]]}))
+        .await;
+    let mut input = h.base.clone();
+    input["events"] = json!([{"type": "example-app.a.one"}]);
+    let path = h.dir.path().join("input.json");
+    std::fs::write(&path, input.to_string()).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_meros-client"))
+        .args(["events.send", "--input"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["refused"], 1, "{v}");
+    assert_eq!(v["delivery_error"]["code"], "wrong_product");
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("wrong_product") && said.contains("example-app"));
+    assert!(!said.contains("relay-events-"), "{said}");
+}

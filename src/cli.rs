@@ -36,6 +36,7 @@ use crate::cloud::{EntitlementAnswer, EntitlementCache};
 use crate::device::EntitlementDevice;
 use crate::events::{Actor, Collector, Emitter, EmitterConfig, Envelope, Event, Severity, Subject};
 use crate::http::{BoxFuture, parse_rfc3339, unix_now};
+use crate::hub::{HubOptions, LocalHub};
 use crate::{
     AccessTokenSource, AccountSupportApi, AuthConfig, BrowserSignInOptions, DeviceIdentity,
     DeviceSignIn, DeviceSigner, Error, FeedResponse, LicenseClient, LicenseConfig, LicenseDevice,
@@ -136,6 +137,7 @@ pub const COMMANDS: &[&str] = &[
     "support.list",
     "support.thread",
     "support.reply",
+    "events.configure",
     "events.send",
     "events.relay",
     "events.flush",
@@ -2887,6 +2889,41 @@ impl Ctx {
             }
             return Ok(json!({"cleared": waiting, "pending": 0}));
         }
+        let own = |e: &Value| e["source"]["product"].as_str() == self.opt("product").as_deref();
+        if op == "configure" {
+            let hub = match self.input.get("hub") {
+                None => {
+                    let kept = state.read_json_strict(EVENTS_HUB)?;
+                    return Ok(json!({"hub": kept.map_or(json!("off"), |k| k["hub"].clone())}));
+                }
+                Some(Value::Null) => json!("off"),
+                Some(h) => h.clone(),
+            };
+            if hub == "off" {
+                state.remove(EVENTS_HUB);
+            } else {
+                self.local_hub(&hub, None)?;
+                let waiting: Vec<Value> = fs::read(&outbox)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+                if !waiting.iter().all(own) {
+                    return Err(bad_input(
+                        "Other products' events wait here, and a local hub takes only this \
+                         product's: run events.flush or events.clear first.",
+                    ));
+                }
+                state.write_json(EVENTS_HUB, &json!({"hub": hub}))?;
+            }
+            return Ok(json!({"hub": hub}));
+        }
+        let configured = state.read_json_strict(EVENTS_HUB)?;
+        if configured.is_some() && op == "relay" {
+            return Err(bad_input(
+                "events.relay can't be used with a local hub configured: it takes only this \
+                 product's own events.",
+            ));
+        }
         let account = match (op, self.opt("account_id")) {
             ("relay", Some(id)) => {
                 if !id.bytes().all(|b| b.is_ascii_graphic()) {
@@ -2898,7 +2935,13 @@ impl Ctx {
             }
             _ => None,
         };
-        let collectors = self.collectors(account).await?;
+        let mut collectors = self.collectors(account, configured.is_some()).await?;
+        let mut hub = None;
+        if let Some(c) = &configured {
+            let same = c["for"] == self.hub_is_for()?;
+            let kept = same.then_some(&c["kept"]);
+            hub = Some((Arc::new(self.local_hub(&c["hub"], kept)?), collectors.pop()));
+        }
         let emitter = Emitter::open(
             EmitterConfig {
                 dir: state.path("events"),
@@ -2911,6 +2954,9 @@ impl Ctx {
             self.transport.clone(),
         )
         .map_err(state_error)?;
+        if let Some((hub, cloud)) = &hub {
+            emitter.connect_hub(self.opt("site"), hub.clone(), cloud.clone());
+        }
         let kept: Vec<Envelope> = fs::read(&outbox)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -2950,6 +2996,19 @@ impl Ctx {
         let bytes = serde_json::to_vec(&left).map_err(state_error)?;
         write_private(&outbox, &bytes).map_err(state_error)?;
         let mut out = json!({"instance": emitter.instance(), "pending": left.len()});
+        if let (Some((hub, _)), Some(c)) = (&hub, &configured) {
+            let now = hub.state().await;
+            out["hub"] = json!({
+                "relay_device_id": now.relay_device_id(),
+                "away": now.away().map(|(until, e)| json!({
+                    "until": until, "code": e.code, "message": e.message, "status": e.status,
+                })),
+            });
+            let next = json!({"hub": c["hub"], "for": self.hub_is_for()?, "kept": now});
+            if next != *c {
+                state.write_json(EVENTS_HUB, &next)?;
+            }
+        }
         if let Some(r) = report {
             out["delivered"] = json!(r.delivered);
             out["accepted"] = json!(r.accepted);
@@ -2971,6 +3030,53 @@ impl Ctx {
         Ok(out)
     }
 
+    /// Who the kept hub state is about: another product or device starts
+    /// afresh.
+    fn hub_is_for(&self) -> Result<Value, Error> {
+        Ok(json!([self.req("product")?, self.device()?.id]))
+    }
+
+    /// The local hub `events.configure` was given, going on from `kept`.
+    fn local_hub(&self, hub: &Value, kept: Option<&Value>) -> Result<LocalHub, Error> {
+        let known =
+            match hub {
+                Value::String(s) if s == "auto" => None,
+                Value::Object(r) => Some(relay_from_input(r).ok_or_else(|| {
+                    bad_input("`hub` needs `id` and `host` (and `port`, `path`).")
+                })?),
+                _ => {
+                    return Err(bad_input(
+                        "`hub` is \"auto\", \"off\" or the hub's {id, host, port, path}.",
+                    ));
+                }
+            };
+        let keys = self.keys()?;
+        if keys.is_empty() {
+            return Err(bad_input(
+                "A local hub is checked against `keys`; give the product's keys.",
+            ));
+        }
+        let client = crate::InstanceClient::new(
+            self.issuer().unwrap_or_default(),
+            self.req("product")?,
+            keys,
+            self.transport.clone(),
+            self.device()?,
+        );
+        let mut options = HubOptions::lan(Arc::new(HeldGrants(self.state()?)));
+        if let Some(fake) = &self.fake {
+            options.finder = fake.relay_finder();
+            options.connector = fake.hub_connector();
+        }
+        if known.is_some() {
+            options.finder = Arc::new(crate::channel::KnownRelay(known));
+        }
+        let kept = kept
+            .and_then(|k| serde_json::from_value(k.clone()).ok())
+            .unwrap_or_default();
+        Ok(LocalHub::new(Arc::new(client), options).resume(kept))
+    }
+
     /// `s` with no collector's token in it, should a collector's answer
     /// repeat the one it was sent.
     fn without_tokens(&self, s: &str) -> String {
@@ -2985,13 +3091,24 @@ impl Ctx {
     /// with the collector's own `token` for `token`; default the issuer with
     /// the signed-in session. The token is used from the input only: nothing
     /// here stores or repeats it. `account` goes with every delivery to a
-    /// `signin` collector.
-    async fn collectors(&self, account: Option<String>) -> Result<Vec<Collector>, Error> {
+    /// `signin` collector. With a `hub` there is at most one, the cloud: it
+    /// takes no `token`, and a missing sign-in matters only once it is used.
+    async fn collectors(
+        &self,
+        account: Option<String>,
+        hub: bool,
+    ) -> Result<Vec<Collector>, Error> {
         let list = match self.input.get("collectors") {
             Some(Value::Array(a)) => a.clone(),
             None | Some(Value::Null) => vec![json!({"url": self.issuer()?, "auth": "signin"})],
             _ => return Err(bad_input("`collectors` must be an array.")),
         };
+        if hub && (list.len() > 1 || list.iter().any(|c| c["auth"] == "token")) {
+            return Err(bad_input(
+                "With a local hub configured, `collectors` names at most one, the cloud. For an \
+                 endpoint with its own token, turn the hub off with events.configure.",
+            ));
+        }
         let mut out = Vec::new();
         for c in list {
             let url = c["url"]
@@ -3002,13 +3119,12 @@ impl Ctx {
                 .as_str()
                 .unwrap_or("signin")
             {
-                "signin" => {
-                    let auth = self.signed_in().await?;
-                    Some(match &account {
-                        Some(id) => Arc::new(ForAccount(auth, id.clone())),
-                        None => auth,
-                    })
-                }
+                "signin" => Some(match (self.signed_in().await, &account) {
+                    (Ok(auth), Some(id)) => Arc::new(ForAccount(auth, id.clone())),
+                    (Ok(auth), None) => auth,
+                    (Err(e), _) if hub => Arc::new(NoSignIn(e)),
+                    (Err(e), _) => return Err(e),
+                }),
                 "token" => {
                     let token = c["token"]
                             .as_str()
@@ -3044,10 +3160,24 @@ impl AccessTokenSource for ForAccount {
     }
 }
 
+/// The cloud beside a local hub while nobody is signed in: events the hub
+/// doesn't take wait.
+struct NoSignIn(Error);
+
+impl AccessTokenSource for NoSignIn {
+    fn access_token(&self, _force: bool) -> BoxFuture<'_, Result<String, Error>> {
+        Box::pin(async { Err(self.0.clone()) })
+    }
+}
+
 /// `s` as a file-name part: anything but letters, digits, `.`, `_` and `-`
 /// becomes `_`.
 /// Where `instance.members` keeps the last good members statement.
 const MEMBERS: &str = "members.json";
+
+/// Where `events.configure` keeps the local hub, and the event commands
+/// where they stand with it.
+const EVENTS_HUB: &str = "events-hub.json";
 
 /// Where `instance.relay.grant` keeps the grants it made.
 const RELAY_GRANTS: &str = "relay-grants.json";
@@ -3191,14 +3321,28 @@ struct FileGrants {
     input: Map<String, Value>,
 }
 
-impl FileGrants {
+/// The same grants, for a call that holds the lock for its whole length.
+struct HeldGrants(Arc<State>);
+
+/// Whichever way the state directory is held.
+trait GrantsFile: Send + Sync {
+    fn with(&self, f: impl FnOnce(&mut Vec<crate::RelayGrant>) -> bool);
+}
+
+impl GrantsFile for FileGrants {
     fn with(&self, f: impl FnOnce(&mut Vec<crate::RelayGrant>) -> bool) {
         let Ok(source) = KeySource::from_input(&self.input, &self.dir) else {
             return;
         };
-        let Ok(state) = State::open(&self.dir, &source) else {
-            return;
-        };
+        if let Ok(state) = State::open(&self.dir, &source) {
+            HeldGrants(Arc::new(state)).with(f);
+        }
+    }
+}
+
+impl GrantsFile for HeldGrants {
+    fn with(&self, f: impl FnOnce(&mut Vec<crate::RelayGrant>) -> bool) {
+        let state = &self.0;
         let mut grants: Vec<crate::RelayGrant> = state
             .read_json(RELAY_GRANTS)
             .and_then(|v| serde_json::from_value(v["grants"].clone()).ok())
@@ -3209,7 +3353,7 @@ impl FileGrants {
     }
 }
 
-impl crate::channel::GrantStore for FileGrants {
+impl<T: GrantsFile> crate::channel::GrantStore for T {
     fn get(&self, relay_device_id: &str) -> Option<crate::RelayGrant> {
         let mut found = None;
         self.with(|g| {
@@ -3290,6 +3434,24 @@ pub async fn run_stream(
     }
 }
 
+/// A relay the caller names: `{id, host, port?, path?, key?}`.
+fn relay_from_input(r: &Map<String, Value>) -> Option<crate::channel::RelayEndpoint> {
+    let text = |k: &str| {
+        let v = r.get(k).and_then(|v| v.as_str());
+        v.unwrap_or_default().to_string()
+    };
+    let mut txt: HashMap<String, String> = ["id", "key", "path"]
+        .map(|k| (k.to_string(), text(k)))
+        .into();
+    txt.insert("v".into(), "1".into());
+    txt.insert("events".into(), "1".into());
+    let port = match r.get("port") {
+        None | Some(Value::Null) => 443,
+        Some(p) => u16::try_from(p.as_u64()?).ok()?,
+    };
+    crate::channel::RelayEndpoint::from_events_record(&text("host"), port, &txt)
+}
+
 async fn channel_stream(
     input: &mut Map<String, Value>,
     transport: Arc<dyn Transport>,
@@ -3319,24 +3481,8 @@ async fn channel_stream(
         Some(Value::String(s)) if s == "auto" => None,
         Some(Value::String(s)) if s == "off" => Some(None),
         Some(Value::Object(r)) => {
-            let text = |k: &str| {
-                r.get(k)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string()
-            };
-            let txt: HashMap<String, String> = [
-                ("v", "1".to_string()),
-                ("id", text("id")),
-                ("key", text("key")),
-                ("path", text("path")),
-            ]
-            .into_iter()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
-            let port = r.get("port").and_then(|v| v.as_u64()).unwrap_or(443) as u16;
-            let ep = crate::channel::RelayEndpoint::from_record(&text("host"), port, &txt)
+            let ep = relay_from_input(r)
+                .filter(|ep| !ep.key.is_empty())
                 .ok_or_else(|| {
                     bad_input("`relay` needs `id`, `host` and `key` (and `port`, `path`).")
                 })?;
