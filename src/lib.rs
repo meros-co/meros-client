@@ -86,9 +86,9 @@ pub use events::{
 pub use http::ReqwestTransport;
 pub use http::{BoxFuture, HttpRequest, HttpResponse, Transport};
 pub use instance::{
-    ChannelAuth, ChannelInfo, ChannelMessage, EventsProof, InstanceClient, InstanceMessage, Member,
-    MemberRole, MembersAnswer, MembersStatement, RelayGrant, RelayUses, verify_members,
-    verify_message,
+    ChannelAuth, ChannelInfo, ChannelMessage, EventsProof, EventsToken, InstanceClient,
+    InstanceMessage, Member, MemberRole, MembersAnswer, MembersStatement, RelayGrant,
+    RelayStatement, RelayUses, verify_members, verify_message, verify_relay_statement,
 };
 pub use license::{
     AuthResult, LicenseClient, LicenseConfig, LicenseLink, LicenseSeat, SignInClaim,

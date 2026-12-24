@@ -431,6 +431,103 @@ pub struct GrantAccepted {
     pub device_id: String,
     #[serde(default)]
     pub expires_at: i64,
+    /// What works at the relay now: `channel`, `events`.
+    #[serde(default)]
+    pub uses: Vec<String>,
+}
+
+/// A relay statement: meros.co's word, signed with the product's key, that
+/// at `iat` the instance and the relay were in the same account and the
+/// grant allowed events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayStatement {
+    pub v: u32,
+    pub typ: String,
+    pub kid: String,
+    pub grant_id: String,
+    pub product: String,
+    pub device_id: String,
+    pub device_pubkey: String,
+    pub relay_device_id: String,
+    pub relay_device_pubkey: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// How far ahead of this clock a relay statement may have been signed.
+const STATEMENT_CLOCK_SKEW: i64 = 600;
+
+/// Verifies a relay statement at `now`: the product key's Ed25519 signature
+/// over the exact payload bytes, the version and type, that it was issued
+/// for this product and instance (device id and key), for `grant` and the
+/// relay it names, and its times. A key id that isn't in `keys` proves
+/// nothing.
+pub fn verify_relay_statement(
+    keys: &[(&str, &str)],
+    statement: &str,
+    product: &str,
+    device: &crate::DeviceIdentity,
+    grant: &RelayGrant,
+    now: i64,
+) -> Result<RelayStatement, String> {
+    let s: RelayStatement = crate::signed::verified_payload(
+        keys,
+        statement,
+        "malformed statement",
+        |s: &RelayStatement| &s.kid,
+    )?;
+    if s.v != 1 || s.typ != "relay_statement" {
+        return Err("not a relay statement".into());
+    }
+    if s.product != product || s.device_id != device.id || s.device_pubkey != device.pubkey {
+        return Err("statement is for another product or instance".into());
+    }
+    if s.grant_id != grant.grant_id {
+        return Err("statement is for another grant".into());
+    }
+    if s.relay_device_id != grant.relay_device_id {
+        return Err("statement is for another relay".into());
+    }
+    if s.iat > now + STATEMENT_CLOCK_SKEW {
+        return Err("statement is from the future".into());
+    }
+    if now >= s.exp {
+        return Err("statement has expired".into());
+    }
+    Ok(s)
+}
+
+/// A token a relay gave this instance for its events, every check passed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EventsToken {
+    pub token: String,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for EventsToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventsToken")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether `sig` is `pubkey`'s (both base64url) over `message`.
+fn signed_by(pubkey: &str, message: &str, sig: &str) -> bool {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let key = URL_SAFE_NO_PAD
+        .decode(pubkey)
+        .ok()
+        .and_then(|k| <[u8; 32]>::try_from(k).ok())
+        .and_then(|k| VerifyingKey::from_bytes(&k).ok());
+    let sig = URL_SAFE_NO_PAD
+        .decode(sig)
+        .ok()
+        .and_then(|s| Signature::from_slice(&s).ok());
+    matches!((key, sig), (Some(k), Some(s)) if k.verify_strict(message.as_bytes(), &s).is_ok())
 }
 
 /// A verified `instance_message` envelope.
@@ -530,11 +627,20 @@ impl InstanceClient {
         fields: &[(&str, &str)],
         send_to: Option<(&dyn crate::Transport, String)>,
     ) -> Result<crate::HttpResponse, Error> {
-        let nonce = crate::device::nonce();
-        let mut all = vec![
-            ("product", self.product.as_str()),
-            ("nonce", nonce.as_str()),
-        ];
+        self.send_with_nonce(url, &crate::device::nonce(), fields, send_to)
+            .await
+    }
+
+    /// [`send_to`](Self::send_to) with the caller's own nonce, for an
+    /// answer that is tied to it.
+    async fn send_with_nonce(
+        &self,
+        url: &str,
+        nonce: &str,
+        fields: &[(&str, &str)],
+        send_to: Option<(&dyn crate::Transport, String)>,
+    ) -> Result<crate::HttpResponse, Error> {
+        let mut all = vec![("product", self.product.as_str()), ("nonce", nonce)];
         all.extend_from_slice(fields);
         let mut request = crate::device::signed_form(self.device.as_ref(), url, &all, unix_now())?
             .header("Accept", "application/json");
@@ -768,6 +874,105 @@ impl InstanceClient {
             return Err(Error::from_response(&r));
         }
         r.parse()
+    }
+
+    /// Asks a relay that accepted `grant` for a token to send it events with
+    /// (`POST {relay}/events-auth`, signed over the relay's path).
+    /// `certificate` is the lowercase hex SHA-256 of the certificate (DER)
+    /// the relay showed on the connection `relay`'s transport uses, and the
+    /// token may be sent only over connections with that certificate.
+    ///
+    /// Before the token is returned, in this order: the statement is
+    /// verified ([`verify_relay_statement`]), then the relay's signature
+    /// ([`EventsProof`]) with the key the statement names, then that the
+    /// certificate is the relay's own. Anything that fails is
+    /// `verify_failed`, and the token is dropped. Refusals:
+    /// `invalid_request`, `bad_signature`, `no_grant`, `events_not_granted`,
+    /// `certificate_mismatch`, meros.co's own codes for the grant,
+    /// `rate_limited`, `events_unavailable` (503).
+    pub async fn relay_events_token(
+        &self,
+        relay: &RelayLink,
+        grant: &RelayGrant,
+        certificate: &str,
+    ) -> Result<EventsToken, Error> {
+        #[derive(Deserialize)]
+        struct Answer {
+            token: String,
+            expires_at: i64,
+            statement: String,
+            cert_sha256: String,
+            sig: String,
+        }
+        let id = self.device.identity().ok_or_else(Error::no_identity)?;
+        let nonce = crate::device::nonce();
+        let url = relay.url("/events-auth");
+        let r = self
+            .send_with_nonce(
+                &url,
+                &nonce,
+                &[
+                    ("grant_id", grant.grant_id.as_str()),
+                    ("cert_sha256", certificate),
+                ],
+                Some((relay.transport.as_ref(), url.clone())),
+            )
+            .await?;
+        if !r.ok() {
+            return Err(Error::from_response(&r));
+        }
+        // Not `parse`: its error would quote a value, which may be the token.
+        let a: Answer = serde_json::from_slice(&r.body)
+            .ok()
+            .filter(|a: &Answer| {
+                !a.token.is_empty() && a.token.bytes().all(|b| b.is_ascii_graphic())
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    Some(r.status),
+                    "bad_response",
+                    "The relay's events token isn't readable.",
+                )
+            })?;
+        let failed = |e: String| {
+            Error::new(
+                None,
+                "verify_failed",
+                format!("The relay's events token: {e}."),
+            )
+        };
+        let statement = verify_relay_statement(
+            &self.key_table(),
+            &a.statement,
+            &self.product,
+            &id,
+            grant,
+            unix_now(),
+        )
+        .map_err(failed)?;
+        let message = EventsProof {
+            product: &self.product,
+            device_id: &id.id,
+            grant_id: &grant.grant_id,
+            nonce: &nonce,
+            cert_sha256: &a.cert_sha256,
+            expires_at: a.expires_at,
+            token_sha256: &crate::cloud::file_hash(a.token.as_bytes()),
+        }
+        .message()
+        .map_err(failed)?;
+        if !signed_by(&statement.relay_device_pubkey, &message, &a.sig) {
+            return Err(failed("it isn't signed by the relay".into()));
+        }
+        if a.cert_sha256 != certificate {
+            return Err(failed(
+                "the certificate on this connection isn't the relay's".into(),
+            ));
+        }
+        Ok(EventsToken {
+            token: a.token,
+            expires_at: a.expires_at.min(statement.exp),
+        })
     }
 
     /// The relay's own authorization for its socket
