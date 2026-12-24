@@ -22,7 +22,8 @@
 //! - [`Services`]: the license, sign-in, cloud and support clients of an
 //!   app, set up together, and [`ServiceSlot`], where its bridge keeps them.
 //! - [`Emitter`]: the Meros Event Envelope v1, logged locally and delivered
-//!   in batches.
+//!   in batches, to collectors or, with [`hub::LocalHub`] (feature
+//!   `channel`), to a local hub while there is one and else the cloud.
 //! - [`fake::FakeMeros`] (feature `fake`): the services in memory, for app
 //!   tests with no network.
 //! - [`cli`] (feature `cli`): the `meros-client` command-line helper, every
@@ -54,6 +55,9 @@ pub mod loopback;
 #[cfg(feature = "channel")]
 pub mod channel;
 
+#[cfg(feature = "channel")]
+pub mod hub;
+
 #[cfg(feature = "cli")]
 pub mod cli;
 
@@ -79,8 +83,8 @@ pub use device::{DeviceIdentity, DeviceSigner, LicenseDevice};
 pub use environment::Environment;
 pub use error::{ConflictHead, Error};
 pub use events::{
-    Actor, Collector, Emitter, EmitterConfig, Envelope, Event, FlushReport, Severity, Source,
-    Subject,
+    Actor, Collector, Emitter, EmitterConfig, Envelope, Event, EventHub, FlushReport, HubAnswer,
+    Severity, Source, Subject,
 };
 #[cfg(feature = "reqwest")]
 pub use http::ReqwestTransport;

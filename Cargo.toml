@@ -114,6 +114,10 @@ name = "channel"
 required-features = ["fake", "channel"]
 
 [[test]]
+name = "hub"
+required-features = ["fake", "channel"]
+
+[[test]]
 name = "keychain"
 required-features = ["cli"]
 

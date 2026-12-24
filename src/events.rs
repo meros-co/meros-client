@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 
 use crate::Error;
 use crate::auth::AccessTokenSource;
-use crate::http::{HttpRequest, Transport};
+use crate::http::{BoxFuture, HttpRequest, HttpResponse, Transport};
 use crate::requests::{RetryRule, send_as_user, with_bearer};
 
 /// The envelope format version.
@@ -179,6 +179,35 @@ pub struct Collector {
     pub token: Option<Arc<dyn AccessTokenSource>>,
 }
 
+/// A local hub's answer to a batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubAnswer {
+    /// The collector's answer at the hub.
+    Answered(HttpResponse),
+    /// It asked to wait (`429`): the batch stays queued for it.
+    Busy(Error),
+    /// There is no hub to send to now, and why.
+    Away(Error),
+}
+
+/// A local hub that takes events ([`hub::LocalHub`](crate::hub::LocalHub)
+/// with feature `channel`).
+pub trait EventHub: Send + Sync {
+    /// Sends it one batch, looking for it first when that is due.
+    fn post<'a>(&'a self, batch: &'a [Envelope]) -> BoxFuture<'a, HubAnswer>;
+}
+
+/// One place each batch has to be taken.
+#[derive(Clone)]
+enum Destination {
+    Collector(Collector),
+    /// The hub, or the cloud while the hub is away.
+    Hub {
+        hub: Arc<dyn EventHub>,
+        cloud: Option<Collector>,
+    },
+}
+
 /// What the events say about their source, and where the log lives.
 #[derive(Debug, Clone)]
 pub struct EmitterConfig {
@@ -226,7 +255,7 @@ struct Inner {
     dir: PathBuf,
     pending: VecDeque<Envelope>,
     dropped: u64,
-    collectors: Vec<Collector>,
+    destinations: Vec<Destination>,
     /// The growing delay, None after a delivery; and when it is over.
     backoff: Option<Duration>,
     held_until: Option<Instant>,
@@ -289,7 +318,7 @@ impl Emitter {
                 dir: config.dir,
                 pending: VecDeque::new(),
                 dropped: 0,
-                collectors,
+                destinations: collectors.into_iter().map(Destination::Collector).collect(),
                 backoff: None,
                 held_until: None,
             })),
@@ -326,7 +355,7 @@ impl Emitter {
         }
         line.push('\n');
         inner.write_log(line.as_bytes());
-        if !inner.collectors.is_empty() {
+        if !inner.destinations.is_empty() {
             if inner.pending.len() >= PENDING_CAP {
                 inner.pending.pop_front();
                 inner.dropped += 1;
@@ -352,7 +381,7 @@ impl Emitter {
             return Err(format!("event {} is over 64 KiB", envelope.id));
         }
         let mut inner = self.inner.lock().unwrap();
-        if inner.collectors.is_empty() {
+        if inner.destinations.is_empty() {
             return Ok(());
         }
         if inner.pending.len() >= PENDING_CAP {
@@ -367,12 +396,36 @@ impl Emitter {
     /// With no collectors, nothing is queued. Any wait after a failed
     /// delivery is over.
     pub fn configure(&self, site: Option<String>, collectors: Vec<Collector>) {
+        self.send_to(
+            site,
+            collectors.into_iter().map(Destination::Collector).collect(),
+        );
+    }
+
+    /// Sends events to a local hub while there is one, and else to `cloud`,
+    /// never to both: each batch has one destination at a time. With
+    /// neither, events wait. What waits goes to whichever takes it next,
+    /// under the same ids and sequence numbers. Replaces
+    /// [`configure`](Self::configure)'s collectors, and is replaced by it.
+    ///
+    /// For an endpoint of the user's own, with its own token, use
+    /// [`configure`](Self::configure): its events never go elsewhere.
+    pub fn connect_hub(
+        &self,
+        site: Option<String>,
+        hub: Arc<dyn EventHub>,
+        cloud: Option<Collector>,
+    ) {
+        self.send_to(site, vec![Destination::Hub { hub, cloud }]);
+    }
+
+    fn send_to(&self, site: Option<String>, destinations: Vec<Destination>) {
         let mut inner = self.inner.lock().unwrap();
         inner.source.site = site;
-        if collectors.is_empty() {
+        if destinations.is_empty() {
             inner.pending.clear();
         }
-        inner.collectors = collectors;
+        inner.destinations = destinations;
         inner.backoff = None;
         inner.held_until = None;
     }
@@ -406,7 +459,7 @@ impl Emitter {
     /// that already took one counts it as a duplicate.
     pub fn requeue(&self, events: Vec<Envelope>) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.collectors.is_empty() {
+        if inner.destinations.is_empty() {
             return;
         }
         for e in events.into_iter().rev() {
@@ -432,9 +485,10 @@ impl Emitter {
         let mut report = FlushReport::default();
         let mut limit = BATCH;
         loop {
-            let (collectors, batch) = {
+            let (destinations, batch) = {
                 let mut inner = self.inner.lock().unwrap();
-                if inner.collectors.is_empty() || (inner.pending.is_empty() && inner.dropped == 0) {
+                if inner.destinations.is_empty() || (inner.pending.is_empty() && inner.dropped == 0)
+                {
                     return report;
                 }
                 if inner.dropped > 0 {
@@ -446,13 +500,13 @@ impl Emitter {
                 }
                 let n = inner.pending.len().min(limit);
                 let batch: Vec<Envelope> = inner.pending.iter().take(n).cloned().collect();
-                (inner.collectors.clone(), batch)
+                (inner.destinations.clone(), batch)
             };
             let mut all_took = true;
             let mut keep = false;
             let mut asked: Option<Duration> = None;
-            for collector in &collectors {
-                match self.deliver(collector, &batch).await {
+            for destination in &destinations {
+                match self.deliver(destination, &batch).await {
                     Ok((a, d, r)) => {
                         report.accepted += a;
                         report.duplicates += d;
@@ -519,14 +573,11 @@ impl Emitter {
         );
     }
 
-    async fn deliver(
-        &self,
-        collector: &Collector,
-        batch: &[Envelope],
-    ) -> Result<(u64, u64, u64), Undelivered> {
+    /// The collector's answer to a batch.
+    async fn post(&self, collector: &Collector, batch: &[Envelope]) -> Result<HttpResponse, Error> {
         let url = format!("{}/v1/events", collector.url.trim_end_matches('/'));
         let account = collector.token.as_ref().and_then(|t| t.events_account());
-        let r = send_as_user(
+        send_as_user(
             self.transport.as_ref(),
             collector.token.as_deref(),
             RetryRule::Any401,
@@ -539,7 +590,22 @@ impl Emitter {
                 with_bearer(r, access)
             },
         )
-        .await?;
+        .await
+    }
+
+    async fn deliver(
+        &self,
+        destination: &Destination,
+        batch: &[Envelope],
+    ) -> Result<(u64, u64, u64), Undelivered> {
+        let r = match destination {
+            Destination::Collector(c) => self.post(c, batch).await?,
+            Destination::Hub { hub, cloud } => match (hub.post(batch).await, cloud) {
+                (HubAnswer::Answered(r), _) => r,
+                (HubAnswer::Away(_), Some(cloud)) => self.post(cloud, batch).await?,
+                (HubAnswer::Busy(e) | HubAnswer::Away(e), _) => return Err(e.into()),
+            },
+        };
         if !r.ok() {
             // Only the collector's own answer refuses a batch for good; a
             // refused token renewal, above, is about the session.

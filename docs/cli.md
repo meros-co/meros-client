@@ -1017,7 +1017,8 @@ Useful knobs for `fake.set`:
   `relay_auth_refusal` (a code `relay-auth` refuses every grant with),
   `relay_advertised` (a relay device id: a relay on the LAN at
   `relay.fake.test`, which `instance.channel` finds), `relay_up` (false: the
-  relay answers `relay_unavailable`), `meros_unreachable` (every call but
+  relay answers `relay_unavailable`), `relay_takes_events` (the relay is also
+  a local hub for events), `meros_unreachable` (every call but
   the relay's fails as offline);
   - `sso_audiences`, `sso_sub`;
 - device registration: `registered_devices` (id → `[pubkey, account]`),

@@ -276,6 +276,24 @@ pub struct FakeState {
     pub relay_up: bool,
     /// Instances the relay has joined for: device id to grant id.
     pub relay_joined: BTreeMap<String, String>,
+    /// Whether the relay takes events, as a local hub: it is found by
+    /// `find_for_events` and answers `events-auth` and `/v1/events`.
+    pub relay_takes_events: bool,
+    /// The relay can't be reached from the instance.
+    pub relay_unreachable: bool,
+    /// The relay's certificate, as lowercase hex SHA-256.
+    pub relay_certificate: String,
+    /// The relay's next refusals: `(call, status, code, Retry-After
+    /// seconds)`, `call` being `grant`, `events-auth` or `events`. The first
+    /// for a call is used up by it.
+    pub relay_refusals: VecDeque<(String, u16, String, Option<u64>)>,
+    /// The grants the relay took events with: device id to what it keeps.
+    pub relay_event_grants: BTreeMap<String, FakeEventGrant>,
+    /// The events tokens the relay gave: token to (device id, grant id,
+    /// expiry).
+    pub relay_event_tokens: BTreeMap<String, (String, String, i64)>,
+    /// Events the relay ingested, as received.
+    pub relay_ingested: Vec<Value>,
     /// Relay channels a relay socket is subscribed to.
     pub relay_subscribed: BTreeSet<String>,
     /// The relay's own `relay.grant` events not yet read: `(relay channel,
@@ -389,6 +407,13 @@ impl Default for FakeState {
             relay_advertised: None,
             relay_up: true,
             relay_joined: BTreeMap::new(),
+            relay_takes_events: false,
+            relay_unreachable: false,
+            relay_certificate: file_hash(b"the relay's certificate"),
+            relay_refusals: VecDeque::new(),
+            relay_event_grants: BTreeMap::new(),
+            relay_event_tokens: BTreeMap::new(),
+            relay_ingested: Vec::new(),
             relay_subscribed: BTreeSet::new(),
             relay_events: Vec::new(),
             meros_unreachable: false,
@@ -546,6 +571,15 @@ struct FakeCode {
 
 /// How long a pushed authorization request's `request_uri` lasts.
 pub const PAR_LIFETIME: i64 = 90;
+
+/// A grant that allows events, as the fake's relay keeps it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FakeEventGrant {
+    pub grant_id: String,
+    pub product: String,
+    pub statement: String,
+    pub statement_expires_at: i64,
+}
 
 /// A device sign-in (RFC 8628) waiting at the fake.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2505,6 +2539,11 @@ fn ingest(st: &mut FakeState, body: &Value) -> HttpResponse {
             json!({"error": "batch_too_large", "max": st.event_batch_cap}),
         );
     }
+    store_events(&mut st.events, events)
+}
+
+/// Adds the events that are valid and new to `stored`.
+fn store_events(stored: &mut Vec<Value>, events: Vec<Value>) -> HttpResponse {
     let (mut accepted, mut duplicates, mut rejected) = (0, 0, 0);
     let mut errors = Vec::new();
     for e in events {
@@ -2518,15 +2557,14 @@ fn ingest(st: &mut FakeState, body: &Value) -> HttpResponse {
             errors.push(json!("invalid envelope"));
             continue;
         }
-        let dup = st
-            .events
+        let dup = stored
             .iter()
             .any(|x| x["id"] == e["id"] && x["source"]["instance"] == e["source"]["instance"]);
         if dup {
             duplicates += 1;
         } else {
             accepted += 1;
-            st.events.push(e);
+            stored.push(e);
         }
     }
     reply(
@@ -3224,14 +3262,138 @@ fn relay_err(status: u16, grant_id: Option<&str>, code: &str) -> HttpResponse {
     reply(status, v)
 }
 
+/// The key the fake relay signs events proofs with.
+const RELAY_SEED: [u8; 32] = [21; 32];
+
+/// The next refusal of a relay's call, if one is set.
+fn relay_refusal(st: &mut FakeState, call: &str) -> Option<HttpResponse> {
+    let i = st.relay_refusals.iter().position(|r| r.0 == call)?;
+    let (_, status, code, after) = st.relay_refusals.remove(i)?;
+    let mut r = relay_err(status, None, &code);
+    if let Some(s) = after {
+        r.headers.push(("Retry-After".into(), s.to_string()));
+    }
+    Some(r)
+}
+
+/// `POST /relay/v1/events-auth`: a token for the relay's own `/v1/events`,
+/// with the statement kept for the grant and the relay's proof.
+fn relay_events_auth(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
+    if let Err(e) = signed_body(st, r, "/relay/v1/events-auth") {
+        return e;
+    }
+    let f: HashMap<String, String> = r.form_fields().into_iter().collect();
+    let field = |k: &str| f.get(k).cloned().unwrap_or_default();
+    let (device, grant_id) = (field("device_id"), field("grant_id"));
+    if grant_id.is_empty() || field("cert_sha256").len() != 64 {
+        return relay_err(400, None, "invalid_request");
+    }
+    let Some(held) = st.relay_event_grants.get(&device).cloned() else {
+        let joined = st.relay_joined.get(&device) == Some(&grant_id);
+        let code = if joined {
+            "events_not_granted"
+        } else {
+            "no_grant"
+        };
+        return relay_err(403, None, code);
+    };
+    if held.grant_id != grant_id || held.product != field("product") {
+        return relay_err(403, None, "no_grant");
+    }
+    if st.revoked_grants.contains(&grant_id) {
+        return relay_err(403, Some(&grant_id), "grant_revoked");
+    }
+    let certificate = st.relay_certificate.clone();
+    if field("cert_sha256") != certificate {
+        return relay_err(403, None, "certificate_mismatch");
+    }
+    let now = unix_now();
+    if held.statement_expires_at <= now {
+        return relay_err(503, None, "events_unavailable");
+    }
+    let expires_at = held.statement_expires_at.min(now + 3600);
+    let token = format!("relay-events-{}", st.next());
+    st.relay_event_tokens.insert(
+        token.clone(),
+        (device.clone(), grant_id.clone(), expires_at),
+    );
+    let message = crate::EventsProof {
+        product: &held.product,
+        device_id: &device,
+        grant_id: &grant_id,
+        nonce: &field("nonce"),
+        cert_sha256: &certificate,
+        expires_at,
+        token_sha256: &file_hash(token.as_bytes()),
+    }
+    .message();
+    let Ok(message) = message else {
+        return relay_err(400, None, "invalid_request");
+    };
+    reply(
+        200,
+        json!({"token": token, "expires_at": expires_at, "statement": held.statement,
+               "cert_sha256": certificate, "sig": sign_message(&RELAY_SEED, &message)}),
+    )
+}
+
+/// `POST /v1/events` at the relay, with a token from `events-auth`.
+fn relay_ingest(st: &mut FakeState, r: &HttpRequest) -> HttpResponse {
+    let held = r
+        .header_value("Authorization")
+        .and_then(|a| a.strip_prefix("Bearer "))
+        .and_then(|t| st.relay_event_tokens.get(t))
+        .filter(|(_, _, expires)| unix_now() < *expires)
+        .and_then(|(device, grant_id, _)| {
+            st.relay_event_grants
+                .get(device)
+                .filter(|g| g.grant_id == *grant_id && !st.revoked_grants.contains(grant_id))
+        });
+    let Some(held) = held else {
+        return relay_err(401, None, "unauthenticated");
+    };
+    let events: Vec<Value> = match r.json_body() {
+        Some(Value::Array(a)) => a,
+        Some(v @ Value::Object(_)) => vec![v],
+        _ => return err(422, "invalid_body"),
+    };
+    if events
+        .iter()
+        .any(|e| e["source"]["product"] != held.product.as_str())
+    {
+        return relay_err(403, None, "wrong_product");
+    }
+    if events.len() > st.event_batch_cap {
+        return reply(
+            413,
+            json!({"error": "batch_too_large", "max": st.event_batch_cap}),
+        );
+    }
+    store_events(&mut st.relay_ingested, events)
+}
+
 /// The relay's LAN calls, as the relay contract has them: `grant`
-/// (presented to meros.co at once), `channel-auth` for its own socket, and
-/// `members` and `revoke` passed to meros.co unchanged.
+/// (presented to meros.co at once), `channel-auth` for its own socket,
+/// `events-auth` and `/v1/events` when it takes events, and `members` and
+/// `revoke` passed to meros.co unchanged.
 fn relay_lan(st: &mut FakeState, r: &HttpRequest, path: &str) -> HttpResponse {
     let Some(relay) = st.relay_advertised.clone() else {
         return HttpResponse::new(404, Vec::new());
     };
-    let call = path.strip_prefix("/relay/v1/").unwrap_or_default();
+    let call = match path {
+        "/v1/events" => "events",
+        p => p.strip_prefix("/relay/v1/").unwrap_or_default(),
+    };
+    if let Some(refusal) = relay_refusal(st, call) {
+        return refusal;
+    }
+    if st.relay_takes_events {
+        match call {
+            "events-auth" => return relay_events_auth(st, r),
+            "events" => return relay_ingest(st, r),
+            _ => {}
+        }
+    }
     let f: HashMap<String, String> = r.form_fields().into_iter().collect();
     let device = f.get("device_id").cloned().unwrap_or_default();
     let joined = st.relay_joined.contains_key(&device);
@@ -3249,24 +3411,48 @@ fn relay_lan(st: &mut FakeState, r: &HttpRequest, path: &str) -> HttpResponse {
                 );
             }
             match check_grant(st, &body, &relay) {
-                Ok(CheckedGrant {
-                    grant_id,
-                    product,
-                    device_id,
-                    ..
-                }) => {
+                Ok(g) => {
+                    let events = g.uses.covers(RelayUses::Events) && st.relay_takes_events;
+                    let mut works = uses_list(g.uses);
+                    works.retain(|u| *u != "events" || events);
+                    // A new grant replaces the one before.
+                    st.relay_event_grants.remove(&g.device_id);
+                    st.relay_joined.remove(&g.device_id);
+                    if events {
+                        let (statement, statement_expires_at) =
+                            relay_statement(&g, &relay, &public_key(&RELAY_SEED));
+                        st.relay_event_grants.insert(
+                            g.device_id.clone(),
+                            FakeEventGrant {
+                                grant_id: g.grant_id.clone(),
+                                product: g.product.clone(),
+                                statement,
+                                statement_expires_at,
+                            },
+                        );
+                    }
+                    let CheckedGrant {
+                        grant_id,
+                        product,
+                        device_id,
+                        expires_at,
+                        uses,
+                        ..
+                    } = g;
                     st.relay_grants.insert(
                         grant_id.clone(),
                         (product.clone(), device_id.clone(), relay.clone()),
                     );
-                    st.relay_joined.insert(device_id.clone(), grant_id.clone());
-                    st.channel_subscribed
-                        .insert(channel_name(&product, &device_id));
-                    st.send_relay_status(&product, &device_id, "joined");
+                    if uses.covers(RelayUses::Channel) {
+                        st.relay_joined.insert(device_id.clone(), grant_id.clone());
+                        st.channel_subscribed
+                            .insert(channel_name(&product, &device_id));
+                        st.send_relay_status(&product, &device_id, "joined");
+                    }
                     reply(
                         200,
                         json!({"grant_id": grant_id, "product": product, "device_id": device_id,
-                               "expires_at": f.get("expires_at").and_then(|e| e.parse::<i64>().ok())}),
+                               "expires_at": expires_at, "uses": works}),
                     )
                 }
                 Err((grant_id, code)) => relay_err(
@@ -3337,10 +3523,73 @@ impl FakeMeros {
     }
 }
 
+#[cfg(feature = "channel")]
+impl FakeMeros {
+    /// Connections to the fake relay, for a
+    /// [`LocalHub`](crate::hub::LocalHub).
+    pub fn hub_connector(self: &Arc<Self>) -> Arc<dyn crate::hub::HubConnector> {
+        Arc::new(FakeHubConnector(self.clone()))
+    }
+}
+
+#[cfg(feature = "channel")]
+struct FakeHubConnector(Arc<FakeMeros>);
+
+/// Takes only the first certificate it sees, as a real connection does.
+#[cfg(feature = "channel")]
+struct FakeHubConnection {
+    fake: Arc<FakeMeros>,
+    first: crate::channel::FirstCertificate,
+}
+
+#[cfg(feature = "channel")]
+impl crate::hub::HubConnector for FakeHubConnector {
+    fn open(&self) -> Result<Arc<dyn crate::hub::HubConnection>, Error> {
+        Ok(Arc::new(FakeHubConnection {
+            fake: self.0.clone(),
+            first: Default::default(),
+        }))
+    }
+}
+
+#[cfg(feature = "channel")]
+impl crate::hub::HubConnection for FakeHubConnection {
+    fn certificate(&self) -> Option<String> {
+        self.first.get().cloned()
+    }
+}
+
+#[cfg(feature = "channel")]
+impl Transport for FakeHubConnection {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, Error>> {
+        Box::pin(async move {
+            let (unreachable, seen) = {
+                let st = self.fake.state();
+                (st.relay_unreachable, st.relay_certificate.clone())
+            };
+            if unreachable || *self.first.get_or_init(|| seen.clone()) != seen {
+                return Err(Error::network("The fake relay can't be reached"));
+            }
+            self.fake.answer(request)
+        })
+    }
+}
+
 /// The fake relay, when advertised, on a fake whose state `access` reaches.
 #[cfg(feature = "channel")]
 pub fn fake_relay_finder(access: FakeStateAccess) -> Arc<dyn crate::channel::RelayFinder> {
     Arc::new(FakeRelayFinder { access })
+}
+
+#[cfg(feature = "channel")]
+fn fake_relay_endpoint(relay_device_id: String) -> crate::channel::RelayEndpoint {
+    crate::channel::RelayEndpoint {
+        relay_device_id,
+        host: RELAY_HOST.into(),
+        port: RELAY_PORT,
+        path: "/relay/v1".into(),
+        key: RELAY_KEY.into(),
+    }
 }
 
 #[cfg(feature = "channel")]
@@ -3353,14 +3602,17 @@ impl crate::channel::RelayFinder for FakeRelayFinder {
     fn find(&self) -> BoxFuture<'_, Option<crate::channel::RelayEndpoint>> {
         let mut id = None;
         (self.access)(&mut |st| id = st.relay_advertised.clone());
-        Box::pin(async move {
-            Some(crate::channel::RelayEndpoint {
-                relay_device_id: id?,
-                host: RELAY_HOST.into(),
-                port: RELAY_PORT,
-                path: "/relay/v1".into(),
-                key: RELAY_KEY.into(),
-            })
-        })
+        Box::pin(async move { Some(fake_relay_endpoint(id?)) })
+    }
+
+    fn find_for_events(&self) -> BoxFuture<'_, Option<crate::channel::RelayEndpoint>> {
+        let mut id = None;
+        (self.access)(&mut |st| {
+            id = st
+                .relay_advertised
+                .clone()
+                .filter(|_| st.relay_takes_events)
+        });
+        Box::pin(async move { Some(fake_relay_endpoint(id?)) })
     }
 }

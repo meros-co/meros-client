@@ -38,6 +38,7 @@ use crate::Error;
 use crate::http::{BoxFuture, Transport, unix_now};
 use crate::instance::{
     ChannelMessage, InstanceClient, MembersAnswer, RELAY_GRANT_MAX_LIFETIME, RelayGrant, RelayLink,
+    RelayUses,
 };
 
 /// One open WebSocket, text frames only.
@@ -88,7 +89,8 @@ pub struct RelayEndpoint {
     pub port: u16,
     /// The base of its calls (TXT `path`), such as `/relay/v1`.
     pub path: String,
-    /// The Pusher app key of its socket (TXT `key`).
+    /// The Pusher app key of its socket (TXT `key`); empty for a relay with
+    /// no socket.
     pub key: String,
 }
 
@@ -96,6 +98,21 @@ impl RelayEndpoint {
     /// From the record's address, port and TXT values; None unless it's
     /// version 1 with an `id` and a `key`.
     pub fn from_record(host: &str, port: u16, txt: &HashMap<String, String>) -> Option<Self> {
+        Self::read(host, port, txt).filter(|ep| !ep.key.is_empty())
+    }
+
+    /// Like [`from_record`](Self::from_record), for one that takes events:
+    /// `events` is `1`. Its `key` is empty when it has no socket.
+    pub fn from_events_record(
+        host: &str,
+        port: u16,
+        txt: &HashMap<String, String>,
+    ) -> Option<Self> {
+        let takes = txt.get("events").is_some_and(|v| v.trim() == "1");
+        Self::read(host, port, txt).filter(|_| takes)
+    }
+
+    fn read(host: &str, port: u16, txt: &HashMap<String, String>) -> Option<Self> {
         let get = |k: &str| {
             txt.get(k)
                 .map(|v| v.trim().to_string())
@@ -113,7 +130,7 @@ impl RelayEndpoint {
             host: host.to_string(),
             port,
             path: path.trim_end_matches('/').to_string(),
-            key: get("key")?,
+            key: get("key").unwrap_or_default(),
         })
     }
 
@@ -125,9 +142,14 @@ impl RelayEndpoint {
         }
     }
 
+    /// `https://{host}:{port}`.
+    pub fn origin(&self) -> String {
+        format!("https://{}", self.authority())
+    }
+
     /// `https://{host}:{port}{path}`, the base of its calls.
     pub fn base_url(&self) -> String {
-        format!("https://{}{}", self.authority(), self.path)
+        format!("{}{}", self.origin(), self.path)
     }
 
     /// Its Pusher protocol 7 socket.
@@ -152,13 +174,25 @@ impl RelayEndpoint {
 pub trait RelayFinder: Send + Sync {
     /// A relay advertising itself now, if any.
     fn find(&self) -> BoxFuture<'_, Option<RelayEndpoint>>;
+
+    /// A relay that takes events, with or without a socket. None unless the
+    /// finder looks for them.
+    fn find_for_events(&self) -> BoxFuture<'_, Option<RelayEndpoint>> {
+        Box::pin(async { None })
+    }
 }
 
-/// A relay the app already knows (or none): no search.
+/// A relay the app already knows (or none): no search. It is taken to take
+/// events; without a key, it has no socket.
 pub struct KnownRelay(pub Option<RelayEndpoint>);
 
 impl RelayFinder for KnownRelay {
     fn find(&self) -> BoxFuture<'_, Option<RelayEndpoint>> {
+        let r = self.0.clone().filter(|ep| !ep.key.is_empty());
+        Box::pin(async move { r })
+    }
+
+    fn find_for_events(&self) -> BoxFuture<'_, Option<RelayEndpoint>> {
         let r = self.0.clone();
         Box::pin(async move { r })
     }
@@ -197,6 +231,34 @@ impl GrantStore for MemoryGrants {
     fn remove(&self, grant_id: &str) {
         self.0.lock().unwrap().retain(|g| g.grant_id != grant_id);
     }
+}
+
+/// The grant kept for a relay, or a new one (true), kept in its place, when
+/// there is none, it is due, it doesn't allow `uses`, or it is the one just
+/// `refused`. A relay keeps one grant of an instance, so the new one also
+/// allows what the old one did.
+pub(crate) fn usable_grant(
+    client: &InstanceClient,
+    grants: &dyn GrantStore,
+    relay_device_id: &str,
+    uses: RelayUses,
+    refused: Option<&str>,
+) -> Result<(RelayGrant, bool), Error> {
+    let held = grants.get(relay_device_id);
+    let uses = match held {
+        Some(g)
+            if g.uses.covers(uses)
+                && !g.due(unix_now())
+                && refused != Some(g.grant_id.as_str()) =>
+        {
+            return Ok((g, false));
+        }
+        Some(g) => g.uses.with(uses),
+        None => uses,
+    };
+    let g = client.relay_grant_for(relay_device_id, uses, RELAY_GRANT_MAX_LIFETIME)?;
+    grants.put(g.clone());
+    Ok((g, true))
 }
 
 /// How the channel finds and reaches the venue's relay.
@@ -448,36 +510,34 @@ impl InstanceChannel {
     ) -> Result<RelayGrant, Ended> {
         let refused = |e: Error| Ended::Error(e, Retry::Fallback);
         let id = &relay.endpoint.relay_device_id;
-        let mut grant = match relay.options.grants.get(id) {
-            Some(g) if !fresh && !g.due(unix_now()) => Some(g),
-            _ => None,
+        let grants = relay.options.grants.as_ref();
+        let mut bad = if fresh {
+            grants.get(id).map(|g| g.grant_id)
+        } else {
+            None
         };
         for _ in 0..2 {
-            let g = match grant.take() {
-                Some(g) => g,
-                None => {
-                    let g = self
-                        .client
-                        .relay_grant(id, RELAY_GRANT_MAX_LIFETIME)
-                        .map_err(refused)?;
-                    relay.options.grants.put(g.clone());
-                    report(
-                        updates,
-                        ChannelUpdate::GrantMade {
-                            grant: Box::new(g.clone()),
-                        },
-                    )?;
-                    g
-                }
-            };
+            let (g, made) =
+                usable_grant(&self.client, grants, id, RelayUses::Channel, bad.as_deref())
+                    .map_err(refused)?;
+            if made {
+                report(
+                    updates,
+                    ChannelUpdate::GrantMade {
+                        grant: Box::new(g.clone()),
+                    },
+                )?;
+            }
             match self.client.present_grant(&relay.link, &g).await {
                 Ok(_) => return Ok(g),
                 Err(e) if e.code == "grant_expired" || e.code == "grant_revoked" => {
-                    relay.options.grants.remove(&g.grant_id);
-                    continue;
+                    bad = Some(g.grant_id);
                 }
                 Err(e) => return Err(refused(e)),
             }
+        }
+        if let Some(id) = bad {
+            grants.remove(&id);
         }
         Err(refused(Error::new(
             None,
@@ -934,19 +994,50 @@ pub fn lan_transport() -> Arc<dyn Transport> {
     Arc::new(crate::ReqwestTransport::with_client(client))
 }
 
-/// Takes any certificate, still checking the handshake's signatures.
+/// The first certificate a connection saw: lowercase hex SHA-256 of its DER.
+pub(crate) type FirstCertificate = Arc<std::sync::OnceLock<String>>;
+
+/// TLS that takes any certificate, or, with `first`, any one at first and
+/// only that one afterwards.
+pub(crate) fn lan_tls(first: Option<FirstCertificate>) -> Result<rustls::ClientConfig, Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(tls_builder(&provider)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate { provider, first }))
+        .with_no_client_auth())
+}
+
+fn tls_builder(
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, Error> {
+    rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::network(format!("TLS: {e}")))
+}
+
+/// Takes any certificate (only the first, when it is remembered), still
+/// checking the handshake's signatures.
 #[derive(Debug)]
-struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
+struct AnyCertificate {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    first: Option<FirstCertificate>,
+}
 
 impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
     fn verify_server_cert(
         &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
         _intermediates: &[rustls::pki_types::CertificateDer<'_>],
         _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if let Some(first) = &self.first {
+            let seen = crate::cloud::file_hash(end_entity);
+            if *first.get_or_init(|| seen.clone()) != seen {
+                return Err(rustls::Error::General("the certificate changed".into()));
+            }
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -960,7 +1051,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -974,12 +1065,14 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -991,16 +1084,10 @@ struct WsSocket(Ws);
 impl Connector for WsConnector {
     fn connect<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Box<dyn Socket>, Error>> {
         Box::pin(async move {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()
-                .map_err(|e| Error::network(format!("TLS: {e}")))?;
             let tls = if self.any_certificate {
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
-                    .with_no_client_auth()
+                lan_tls(None)?
             } else {
+                let builder = tls_builder(&Arc::new(rustls::crypto::ring::default_provider()))?;
                 let mut roots = rustls::RootCertStore::empty();
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                 builder.with_root_certificates(roots).with_no_client_auth()
@@ -1078,6 +1165,22 @@ impl Default for MdnsRelayFinder {
 #[cfg(feature = "mdns")]
 impl RelayFinder for MdnsRelayFinder {
     fn find(&self) -> BoxFuture<'_, Option<RelayEndpoint>> {
+        self.browse(RelayEndpoint::from_record)
+    }
+
+    fn find_for_events(&self) -> BoxFuture<'_, Option<RelayEndpoint>> {
+        self.browse(RelayEndpoint::from_events_record)
+    }
+}
+
+/// Reads a record: its address, port and TXT values.
+#[cfg(feature = "mdns")]
+type ReadRecord = fn(&str, u16, &HashMap<String, String>) -> Option<RelayEndpoint>;
+
+#[cfg(feature = "mdns")]
+impl MdnsRelayFinder {
+    /// The first relay whose record `read` takes.
+    fn browse(&self, read: ReadRecord) -> BoxFuture<'_, Option<RelayEndpoint>> {
         Box::pin(async move {
             use mdns_sd::{ServiceDaemon, ServiceEvent};
             let daemon = ServiceDaemon::new().ok()?;
@@ -1100,8 +1203,7 @@ impl RelayFinder for MdnsRelayFinder {
                             continue;
                         };
                         let txt = s.txt_properties.clone().into_property_map_str();
-                        let Some(ep) = RelayEndpoint::from_record(&ip.to_string(), s.port, &txt)
-                        else {
+                        let Some(ep) = read(&ip.to_string(), s.port, &txt) else {
                             continue;
                         };
                         if self
@@ -1167,6 +1269,38 @@ mod tests {
                 RelayEndpoint::from_record("10.0.0.1", 443, &bad).is_none(),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn an_events_record_needs_events_1_and_no_key() {
+        let read = |pairs: &[(&str, &str)]| {
+            let txt = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            RelayEndpoint::from_events_record("10.0.0.1", 8443, &txt)
+        };
+        let ep = read(&[
+            ("v", "1"),
+            ("id", "r"),
+            ("path", "/relay/v1"),
+            ("events", "1"),
+        ])
+        .unwrap();
+        assert_eq!(ep.origin(), "https://10.0.0.1:8443");
+        assert_eq!(ep.key, "");
+        assert!(
+            read(&[("v", "1"), ("id", "r"), ("events", "1"), ("key", "k")])
+                .is_some_and(|ep| ep.key == "k")
+        );
+        for bad in [
+            &[("v", "1"), ("id", "r"), ("key", "k")][..],
+            &[("v", "1"), ("id", "r"), ("events", "0")],
+            &[("v", "2"), ("id", "r"), ("events", "1")],
+            &[("v", "1"), ("events", "1")],
+        ] {
+            assert!(read(bad).is_none(), "{bad:?}");
         }
     }
 }
