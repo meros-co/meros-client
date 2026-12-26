@@ -272,15 +272,29 @@ async fn a_device_license_activates_renews_works_offline_and_releases() {
 
     // Offline: the blob goes to the service by other means, the token comes
     // back and is imported.
+    let request = |blob: &Value| {
+        base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            blob.as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    // Never padded, whatever its length: three keys in a row give every one.
+    let mut lengths = std::collections::BTreeSet::new();
+    for key in ["KEY-1", "KEY-12", "KEY-123"] {
+        let r = env
+            .ok("license.offline_request", json!({"license_key": key}))
+            .await;
+        let body = request(&r["blob"]);
+        lengths.insert(body.len() % 3);
+        serde_json::from_slice::<Value>(&body).unwrap();
+    }
+    assert_eq!(lengths.len(), 3);
     let blob = env
         .ok("license.offline_request", json!({"license_key": "KEY-1"}))
         .await["blob"]
         .clone();
-    let body = base64::Engine::decode(
-        &base64::engine::general_purpose::URL_SAFE,
-        blob.as_str().unwrap(),
-    )
-    .unwrap();
+    let body = request(&blob);
     let r = env
         .fake
         .send(
