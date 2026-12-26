@@ -174,6 +174,9 @@ let user = loop {
 The poll fails with `expired_token` or `access_denied`; start again with a new
 code either way.
 
+An iOS, tvOS or macOS app that links the crate in a static library lists no
+system frameworks for it: the crate uses none.
+
 ## Tests
 
 `cargo test --all-features` runs everything against `FakeMeros`. It checks
